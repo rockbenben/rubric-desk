@@ -1,0 +1,80 @@
+import type { Rule } from './quick.js';
+import type { DecisionResult, ProcessingScheme, RuleExample } from './types.js';
+
+export function answers(rule: Rule): string[] {
+  if (rule.questionType === 'noul') return ['是', '否'];
+  if (rule.questionType === 'choice') return Object.keys(rule.choiceCriteria ?? {});
+  return Array.from({ length: rule.scoreCriteria?.length || 4 }, (_, i) => String(i));
+}
+
+export function prediction(rule: Rule, result: Pick<DecisionResult, 'scoreValue' | 'choiceValue' | 'noulProb'>): string {
+  if (rule.questionType === 'score') return String(Math.round(result.scoreValue ?? NaN));
+  if (rule.questionType === 'choice') return result.choiceValue ?? '';
+  return (result.noulProb ?? 0) >= (rule.noulThreshold ?? 0.5) ? '是' : '否';
+}
+
+// Older confirmations saved the entire rendered label, including the model probability.
+export function reviewedAnswer(rule: Rule, result: DecisionResult, raw?: string): string | undefined {
+  if (!raw) return;
+  const value = raw === result.verdictLabel ? prediction(rule, result) : raw.trim();
+  return answers(rule).includes(value) ? value : undefined;
+}
+
+export function exampleLabel(ex: RuleExample) {
+  return ex.expected !== undefined ? '期望答案 · ' + ex.expected : ex.polarity === 'positive' ? '正例' : '反例';
+}
+
+export function exampleDestination(
+  schemes: ProcessingScheme[], sourceId: string, templateId: string | undefined, rule: Rule, expected: string,
+) {
+  const compatible = (candidate: Rule) => candidate.key === rule.key &&
+    candidate.questionType === rule.questionType && candidate.instructions === rule.instructions &&
+    answers(candidate).includes(expected);
+  const candidates = schemes.filter(t => t.rules.some(compatible));
+  const target = candidates.find(t => t.id === templateId) ??
+    candidates.find(t => t.rules.some(r => r.examples.some(ex => ex.sourceId === sourceId))) ??
+    candidates.find(t => templateId && t.rules.some(r => r.templateSource?.id === templateId || r.examples.some(ex => ex.sourceTemplateId === templateId)));
+  return { target, compatible };
+}
+
+export function addExample(rule: Rule, example: RuleExample): Rule {
+  if (!example.expected || !answers(rule).includes(example.expected)) throw new Error('答案与模板不匹配，请检查题型和选项。');
+  if (!example.text.trim()) throw new Error('请填写示例内容。');
+  const others = rule.examples.filter(e => !example.sourceId || e.sourceId !== example.sourceId);
+  if (others.some(e => e.text.trim() === example.text.trim())) {
+    throw new Error('这个问题已有相同材料，请先在模板中检查已有示例。');
+  }
+  return { ...rule, examples: [...others, example] };
+}
+
+export interface Counts {
+  total: number;
+  reviewed: number;
+  correct: number;
+  invalid: number;
+}
+
+export type TemplateStats = Record<string, { gemini: Counts; mock: Counts }>;
+
+export const emptyCounts = (): Counts => ({ total: 0, reviewed: 0, correct: 0, invalid: 0 });
+
+export function countAnswer(counts: Counts, rule: Rule, result: DecisionResult, raw?: string) {
+  counts.total++;
+  if (!raw) return;
+  const expected = reviewedAnswer(rule, result, raw);
+  const predicted = prediction(rule, result);
+  if (!expected || !answers(rule).includes(predicted)) {
+    counts.invalid++;
+    return;
+  }
+  counts.reviewed++;
+  if (expected === predicted) counts.correct++;
+}
+
+export interface ExamplePool {
+  revision: string;
+  destination: string;
+  create: boolean;
+  samples: Array<{ id: string; question: string; text: string; expected: string; source: 'quick' | 'batch' }>;
+  skipped: { reserved: number; duplicate: number; conflict: number; unavailable: number };
+}

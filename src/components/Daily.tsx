@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, BookmarkPlus, Check, ChevronRight, CircleHelp, Copy, FileCheck2, History, ImagePlus,
+import { ArrowRight, BookmarkPlus, ChevronRight, CircleHelp, Copy, FileCheck2, History, ImagePlus,
   Inbox, ListOrdered, MessageSquareText, Pencil, Plus, Search, ShieldCheck, Star, Trash2, X, Zap } from 'lucide-react';
 import type { AppSettings, ProcessingScheme } from '../../shared/types';
 import { presets, question, type QuickRecord, type Template } from '../../shared/quick';
 import { api } from '../api';
 import type { Capture } from '../../shared/capture';
 import { DesktopShortcuts } from './DesktopShortcuts';
+import { Holdouts } from './Holdouts';
+import { Backtest } from './Backtest';
+import { ReviewAnswer } from './ReviewAnswer';
+import type { TemplateStats, Counts } from '../../shared/learning';
 import { TemplateEditor } from './TemplateEditor';
 
 export type Page = 'quick' | 'library' | 'batch' | 'history';
@@ -13,6 +17,15 @@ const icons = [MessageSquareText, ListOrdered, Inbox, ShieldCheck, FileCheck2, C
 const labels = { noul: '是非', choice: '分类', score: '评分' };
 const blank: Template = { name: '', description: '', category: '我的模板', selectedFields: [], rules: [question('')] };
 const date = (s: string) => new Date(s).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+function Rate({ counts, label }: { counts?: Counts; label: string }) {
+  const { correct = 0, reviewed = 0, total = 0, invalid = 0 } = counts ?? {};
+  return <div className="rate">
+    <div className="desk-line"><span>{label}</span>
+      <b>{reviewed ? Number((100 * correct / reviewed).toFixed(1)) + '%' : '暂无数据'}</b></div>
+    {total > 0 && <small>正确 {correct} / 复核 {reviewed} · 共 {total} 题{invalid > 0 && ' · 无法比对 ' + invalid}</small>}
+  </div>;
+}
 
 export function Daily({ page, navigate, schemes, reload, settings }: {
   page: Page;
@@ -25,11 +38,15 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
   const [text, setText] = useState('');
   const [image, setImage] = useState<string>();
   const [custom, setCustom] = useState('');
+  const [snapshotSource, setSnapshotSource] = useState<string>();
   const [snapshot, setSnapshot] = useState<ProcessingScheme>();
   const [selected, setSelected] = useState('');
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('全部');
   const [stars, setStars] = useState<string[]>(() => JSON.parse(localStorage.getItem('desk-stars') || '[]'));
+  const [holdouts, setHoldouts] = useState<ProcessingScheme>();
+  const [backtest, setBacktest] = useState<ProcessingScheme>();
+  const [stats, setStats] = useState<TemplateStats>();
   const [history, setHistory] = useState<QuickRecord[]>([]);
   const [record, setRecord] = useState<QuickRecord>();
   const [editor, setEditor] = useState<{ value: Template; id?: string }>();
@@ -46,6 +63,13 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
   const query = search.trim().toLowerCase();
   const showError = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
   useEffect(() => { api.history().then(setHistory).catch(showError); }, []);
+  useEffect(() => {
+    if (!library) return;
+    let current = true;
+    setStats(undefined);
+    api.templateStats().then(data => { if (current) setStats(data); }).catch(showError);
+    return () => { current = false; };
+  }, [library, history]);
   useEffect(() => { setSearch(''); }, [page]);
   const useTemplate = (id: string) => {
     if (record) {
@@ -82,8 +106,9 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
     setBusy(true);
     setError('');
     try {
-      const result = await api.judge({ text, image, mode: settings.adapterMode,
-        template: active ?? { ...customTemplate, name: custom.trim().slice(0, 48) } });
+      const template = active?.id === 'snapshot' ? { ...active, id: snapshotSource } :
+        active ?? { ...customTemplate, name: custom.trim().slice(0, 48) };
+      const result = await api.judge({ text, image, mode: settings.adapterMode, template });
       setHistory(old => [result, ...old]);
       setRecord(result);
     } catch (e) { showError(e); } finally { setBusy(false); }
@@ -98,13 +123,14 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
     } catch (e) { showError(e); }
   };
   const review = async (ruleId: string, value: string) => {
-    if (!record || busy || !value.trim()) return;
+    if (!record || busy || !value.trim()) return false;
     setBusy(true);
     try {
       const next = await api.reviewQuick(record.id, ruleId, value);
       setHistory(old => old.map(h => h.id === next.id ? next : h));
       setRecord(next);
-    } catch (e) { showError(e); } finally { setBusy(false); }
+      return true;
+    } catch (e) { showError(e); return false; } finally { setBusy(false); }
   };
   const visible = library ? templates.filter(t =>
     (filter === '全部' || (filter === '收藏' ? stars.includes(t.id) : filter === '我的' ? schemes.includes(t) : presets.includes(t))) &&
@@ -124,9 +150,9 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
     });
   };
   const receive = (capture: Capture) => {
-    if (busy || editor || pending || document.querySelector('.modal-backdrop') || (!record && (text || image))) {
+    if (busy || editor || holdouts || backtest || pending || document.querySelector('.modal-backdrop') || (!record && (text || image))) {
       setPending(capture);
-      if (!editor) {
+      if (!editor && !holdouts && !backtest) {
         navigate('quick');
         window.scrollTo(0, 0);
       }
@@ -192,26 +218,17 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
       <div className="desk-line"><h2>{record.template.name}</h2><small>{record.mode === 'mock' ? '本地模拟' : record.results[0].model} · {date(record.createdAt)}</small></div>
       <p className="source">{record.text}</p>
       {record.image && <img src={record.image} alt="原始图片"/>}
-      {record.results.map((r, i) => <article key={r.id}>
-        <h3>{record.template.rules[i].name}</h3>
-        <div className="desk-line">
-          <strong>{r.verdictLabel}</strong>
-          <span className={r.confidence < settings.lowConfidenceThreshold ? 'warn' : ''}>
-            {r.confidence < settings.lowConfidenceThreshold && '建议复核 · '}置信度 {Math.round(r.confidence * 100)}%</span>
-        </div>
-        <div className="desk-line">
-          <span>{record.reviews[r.ruleId] ? '已复核 · ' + record.reviews[r.ruleId] : '待复核'}</span>
-          <div><button className="plain" disabled={busy} onClick={() => review(r.ruleId, r.verdictLabel)}><Check size={16}/>确认</button>
-            <button className="plain" disabled={busy} onClick={() => review(r.ruleId, window.prompt('输入正确结论', record.reviews[r.ruleId] || '') || '')}><Pencil size={15}/>纠正</button></div>
-        </div>
-      </article>)}
+      {record.results.map((result, index) => <ReviewAnswer key={result.id} record={record} index={index}
+        threshold={settings.lowConfidenceThreshold} schemes={schemes} busy={busy} review={review}
+        onSaved={async id => { await reload(); setSelected(id); }}/>)}
       <div className="desk-line">
         <button className="btn" disabled={busy} onClick={() => {
           setText(record.text); setImage(record.image); setRecord(undefined);
-          if (record.template.rules[0].key === 'question') {
+          if (!record.template.id && record.template.rules[0].key === 'question') {
             setCustom(record.template.rules[0].instructions);
             setSelected('');
           } else {
+            setSnapshotSource(record.template.id);
             setSnapshot({ ...record.template, id: 'snapshot', createdAt: record.createdAt, updatedAt: record.createdAt,
               name: record.template.name.replace(/（历史版本）$/, '') + '（历史版本）' });
             setSelected('snapshot');
@@ -220,7 +237,13 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
         <button className="btn" onClick={() => setEditor({ value: record.template })}><BookmarkPlus size={16}/>另存为模板</button>
       </div>
     </section>}
-    <DesktopShortcuts onCapture={receive}/>
+    <div hidden={!quick}><DesktopShortcuts onCapture={receive}/></div>
+    {library && <details className="stats-help">
+      <summary>准确率怎么算？</summary>
+      每个问题单独计数。准确率为模型原判与人工最终答案一致的题数 ÷ 可比对的逐项复核题数。评分四舍五入到最近等级。
+      按模板累计各版本的快速判断及仍有效的批量结果。跳过试运行、批量确认和未复核题目。模拟结果单列。
+      复核样本可能有偏差，不能代表未复核材料。
+    </details>}
     {(quick || library) && <>
       {quick && <div className="desk-line section-title"><h2>常用模板</h2>
         <button className="plain" onClick={() => navigate('library')}>全部模板<ChevronRight size={15}/></button></div>}
@@ -240,11 +263,22 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
               const next = starred ? stars.filter(s => s !== t.id) : [t.id, ...stars];
               setStars(next); localStorage.setItem('desk-stars', JSON.stringify(next));
             }}><Star size={16} fill={starred ? 'currentColor' : 'none'}/></button>
+            {library && <div className="template-stats">
+              {stats ? <>
+                <Rate counts={stats[t.id]?.gemini} label="实测准确率"/>
+                {Boolean(stats[t.id]?.mock.total) && <Rate counts={stats[t.id].mock} label="模拟一致率"/>}
+              </> : <small>正在读取统计…</small>}
+              <small>示例 {t.rules.reduce((n, rule) => n + rule.examples.length, 0)} 条</small>
+              <div className="desk-line test-link">
+                <button className="plain" onClick={() => setHoldouts(t)}>独立测试集</button>
+                <button className="plain" onClick={() => setBacktest(t)}>模板回测</button>
+              </div>
+            </div>}
             {library && <div className="desk-line">
               <button className="plain" onClick={() => setEditor({ value: t, id: index < 0 ? t.id : undefined })}>
                 <Pencil size={14}/>{index < 0 ? '编辑' : '复制编辑'}</button>
               {index < 0 && <button className="plain" aria-label={'删除' + t.name} onClick={async () => {
-                if (!confirm('删除模板「' + t.name + '」？已完成的判断会保留。')) return;
+                if (!confirm('删除模板「' + t.name + '」？已完成的判断和独立测试集会保留。')) return;
                 try { await api.deleteScheme(t.id); await reload(); } catch (e) { showError(e); }
               }}><Trash2 size={15}/></button>}
               <button className="plain" onClick={() => useTemplate(t.id)}>使用<ArrowRight size={14}/></button>
@@ -266,7 +300,7 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
             <small>{h.mode === 'mock' && '模拟 · '}{date(h.createdAt)}</small>
           </button>
           {!quick && <button className="plain" aria-label="删除记录" onClick={async () => {
-            if (!confirm('删除这条本地判断记录和原始材料？')) return;
+            if (!confirm('删除这条本地判断记录和原始材料？独立测试集中的副本会保留。')) return;
             try {
               await api.deleteQuick(h.id); setHistory(history.filter(item => item.id !== h.id));
               if (record?.id === h.id) setRecord(undefined);
@@ -275,6 +309,8 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
         </div>)}
       </section>
     </>}
+    {holdouts && <Holdouts template={holdouts} reload={reload} close={() => setHoldouts(undefined)}/>}
+    {backtest && <Backtest template={backtest} close={() => setBacktest(undefined)}/>}
     {editor && <TemplateEditor initial={editor.value} close={() => setEditor(undefined)} onSave={async value => {
       const saved = await api.saveScheme(value, editor.id);
       await reload();

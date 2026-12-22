@@ -1,3 +1,5 @@
+import type { HoldoutInfo, TestEvent, TestPlan } from '../shared/backtest';
+import type { ExamplePool, TemplateStats } from '../shared/learning';
 import type { QuickInput, QuickRecord } from '../shared/quick';
 import type {
   AppSettings,
@@ -151,7 +153,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ goal, applyNow }),
     }),
-  addRuleExample: (ruleId: string, payload: { polarity: 'positive' | 'negative'; text: string; note?: string }) =>
+  addRuleExample: (ruleId: string, payload: { sourceItemId?: string; polarity: 'positive' | 'negative'; text: string; note?: string }) =>
     request<DecisionRule>(`/api/rules/${ruleId}/examples`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -209,6 +211,45 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  backtestPlan: (id: string, query = '') => request<TestPlan>(`/api/backtests/${id}${query}`),
+  examplePool: (id: string) => request<ExamplePool>(`/api/backtests/${id}/examples`),
+  addExamples: (id: string, revision: string, ids: string[]) =>
+    request<{ template: ProcessingScheme; added: number }>(`/api/backtests/${id}/examples`, {
+      method: 'POST', body: JSON.stringify({ revision, ids }),
+    }),
+  undoExamples: (id: string, setId: string, batchId: string, exampleId?: string) =>
+    request<ProcessingScheme>(`/api/backtests/${id}/sets/${setId}/undo`, {
+      method: 'POST', body: JSON.stringify({ batchId, exampleId }),
+    }),
+  holdouts: (id: string) => request<HoldoutInfo[]>(`/api/backtests/${id}/sets`),
+  createHoldout: (id: string, revision: string, ids: string[], name: string) =>
+    request<HoldoutInfo>(`/api/backtests/${id}/sets`, { method: 'POST', body: JSON.stringify({ revision, ids, name }) }),
+  deleteHoldout: (id: string, setId: string) =>
+    request(`/api/backtests/${id}/sets/${setId}`, { method: 'DELETE' }),
+  runBacktest: async (id: string, plan: TestPlan, ids: string[], signal: AbortSignal, emit: (event: TestEvent) => void,
+    batch?: { ids: string[]; revision: string; analyze: boolean },
+    removeNegative?: { batchId: string; digest: string }) => {
+    const response = await fetch(`/api/backtests/${id}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+      body: JSON.stringify({ ids, batch, removeNegative, setId: plan.holdout?.id, revision: plan.revision, confirmCloud: plan.mode === 'gemini' }),
+    });
+    if (!response.ok || !response.body) throw new Error((await response.json()).error || '无法启动回测。');
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('连接已中断，请重新回测。');
+      const lines = (pending + value).split('\n');
+      pending = lines.pop()!;
+      for (const line of lines) {
+        const event: TestEvent = JSON.parse(line);
+        if ('error' in event) throw new Error(event.error);
+        emit(event);
+        if ('summary' in event || 'report' in event) return;
+      }
+    }
+  },
+  templateStats: () => request<TemplateStats>('/api/template-stats'),
   listSchemes: () => request<{ schemes: ProcessingScheme[] }>('/api/schemes'),
   saveScheme: (scheme: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, editId?: string) =>
     request<ProcessingScheme>('/api/schemes', {

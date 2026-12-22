@@ -1,3 +1,4 @@
+import { exampleLabel } from '../../shared/learning';
 import React, { useRef, useState } from 'react';
 import type {
   DecisionRule,
@@ -633,7 +634,7 @@ export const StepRules: React.FC<Props> = ({
                                   style={{ fontSize: 12, background: 'var(--surface-subtle)', padding: '4px 8px', borderRadius: 6 }}
                                 >
                                   <span>
-                                    [{ex.polarity === 'positive' ? '正例' : '反例'}] {ex.text}
+                                    [{exampleLabel(ex)}] {ex.text} {ex.note}
                                   </span>
                                   <button
                                     className="btn btn-sm"

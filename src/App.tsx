@@ -96,7 +96,7 @@ export default function App() {
   const handleDeleteWorkspace = async () => {
     if (!detail) return;
     const ok = window.confirm(
-      `确定删除工作区「${detail.workspace.name}」吗？\n这会移除该工作区在本地 SQLite 中的分析记录与快照，不会影响您磁盘上的原始文件。`,
+      `确定删除工作区「${detail.workspace.name}」吗？\n这会移除该工作区在本地 SQLite 中的分析记录与快照，不会影响您磁盘上的原始文件。独立测试集中的副本会保留。`,
     );
     if (!ok) return;
     const res = await api.deleteWorkspace(detail.workspace.id);
@@ -222,6 +222,7 @@ export default function App() {
 
             {step === 'review' && (
               <StepReviewExport
+                schemes={schemes}
                 workspaceId={detail.workspace.id}
                 items={detail.items}
                 rules={detail.rules}

@@ -6,7 +6,7 @@ export type Rule = Template['rules'][number];
 export interface QuickInput {
   text: string;
   image?: string;
-  template: Template;
+  template: Template & { id?: string };
   mode: AdapterMode;
 }
 

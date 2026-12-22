@@ -107,6 +107,7 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
     try {
       const snippet = `${item.title ? `${item.title}：` : ''}${item.primaryText}`.slice(0, 140);
       const updated = await api.addRuleExample(ruleId, {
+        sourceItemId: item.id,
         polarity,
         text: snippet,
         note: '来自试运行样本一键反馈',

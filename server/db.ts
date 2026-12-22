@@ -1,3 +1,5 @@
+import type { FrozenCase } from './engine/holdout.js';
+import type { HoldoutInfo, HoldoutRun, TestSummary } from '../shared/backtest.js';
 import type { QuickRecord } from '../shared/quick.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -193,6 +195,13 @@ export class WorkbenchDB {
         input_tokens INTEGER NOT NULL DEFAULT 0
       );
 
+      CREATE TABLE IF NOT EXISTS holdouts (
+        id TEXT PRIMARY KEY, info TEXT NOT NULL, cases_json TEXT NOT NULL, guards TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS holdout_runs (
+        set_id TEXT NOT NULL, report TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_holdout_runs ON holdout_runs(set_id);
       CREATE TABLE IF NOT EXISTS quick_history (
         id TEXT PRIMARY KEY, snapshot TEXT NOT NULL, image TEXT, created_at TEXT NOT NULL
       );
@@ -201,6 +210,12 @@ export class WorkbenchDB {
       CREATE INDEX IF NOT EXISTS idx_results_ws ON decision_results(workspace_id, item_id);
       CREATE INDEX IF NOT EXISTS idx_reviews_ws ON human_reviews(workspace_id, item_id);
     `);
+    if (!this.queryAll<{ name: string }>('PRAGMA table_info(decision_rules)').some(c => c.name === 'template_source')) {
+      this.db.run('ALTER TABLE decision_rules ADD COLUMN template_source TEXT');
+    }
+    if (!this.queryAll<{ name: string }>('PRAGMA table_info(human_reviews)').some(c => c.name === 'automatic')) {
+      this.db.run('ALTER TABLE human_reviews ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0');
+    }
     if (!this.queryAll<{ name: string }>('PRAGMA table_info(decision_results)').some(c => c.name === 'input_signature')) {
       this.db.run("ALTER TABLE decision_results ADD COLUMN input_signature TEXT NOT NULL DEFAULT ''");
     }
@@ -620,6 +635,7 @@ export class WorkbenchDB {
       id: String(r.id),
       workspaceId: String(r.workspace_id),
       key: String(r.rule_key),
+      templateSource: r.template_source && Number(r.version) === 1 ? JSON.parse(String(r.template_source)) : undefined,
       name: String(r.name),
       questionType: r.question_type as DecisionRule['questionType'],
       instructions: String(r.instructions),
@@ -640,6 +656,7 @@ export class WorkbenchDB {
     input: Omit<DecisionRule, 'id' | 'workspaceId' | 'key' | 'version' | 'createdAt' | 'updatedAt'> & {
       key?: string;
     },
+    source?: DecisionRule['templateSource'],
   ): DecisionRule {
     const now = new Date().toISOString();
     const id = uid('rule');
@@ -651,8 +668,8 @@ export class WorkbenchDB {
     }
     this.exec(
       `INSERT INTO decision_rules
-       (id, workspace_id, rule_key, name, question_type, instructions, noul_criteria_json, noul_threshold, choice_criteria_json, score_criteria_json, examples_json, enabled, version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+       (id, workspace_id, rule_key, name, question_type, instructions, noul_criteria_json, noul_threshold, choice_criteria_json, score_criteria_json, examples_json, enabled, version, created_at, updated_at, template_source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
       [
         id,
         workspaceId,
@@ -668,6 +685,7 @@ export class WorkbenchDB {
         input.enabled === false ? 0 : 1,
         now,
         now,
+        source ? JSON.stringify(source) : null,
       ],
     );
     this.saveSync();
@@ -811,9 +829,9 @@ export class WorkbenchDB {
     const now = new Date().toISOString();
     const id = uid('rev');
     this.exec(
-      `INSERT OR REPLACE INTO human_reviews (id, workspace_id, item_id, rule_id, override_verdict, status, note, updated_at, result_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT id FROM decision_results WHERE item_id = ? AND rule_id = ?))`,
-      [id, input.workspaceId, input.itemId, input.ruleId, input.overrideVerdict, input.status, input.note, now, input.itemId, input.ruleId],
+      `INSERT OR REPLACE INTO human_reviews (id, workspace_id, item_id, rule_id, override_verdict, status, note, updated_at, automatic, result_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT id FROM decision_results WHERE item_id = ? AND rule_id = ?))`,
+      [id, input.workspaceId, input.itemId, input.ruleId, input.overrideVerdict, input.status, input.note, now, input.automatic ? 1 : 0, input.itemId, input.ruleId],
     );
     this.saveSync();
     return { ...input, id, updatedAt: now };
@@ -833,6 +851,7 @@ export class WorkbenchDB {
       ruleId: String(r.rule_id),
       overrideVerdict: String(r.override_verdict),
       status: r.status as HumanReview['status'],
+      automatic: Boolean(r.automatic),
       note: String(r.note ?? ''),
       updatedAt: String(r.updated_at),
     }));
@@ -844,6 +863,12 @@ export class WorkbenchDB {
       ON CONFLICT(id) DO UPDATE SET snapshot = excluded.snapshot`,
       [record.id, JSON.stringify(snapshot), image ?? null, record.createdAt]);
     this.saveSync();
+  }
+
+  linkedWorkspaces(): string[] {
+    return this.queryAll<{ workspace_id: string }>(
+      'SELECT DISTINCT workspace_id FROM decision_rules WHERE template_source IS NOT NULL AND version = 1',
+    ).map(row => row.workspace_id);
   }
 
   listQuick(): QuickRecord[] {
@@ -876,6 +901,12 @@ export class WorkbenchDB {
   }
 
   saveScheme(input: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, previous?: ProcessingScheme): ProcessingScheme {
+    const saved = this.writeScheme(input, previous);
+    this.saveSync();
+    return saved;
+  }
+
+  private writeScheme(input: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, previous?: ProcessingScheme): ProcessingScheme {
     const now = new Date().toISOString();
     const id = previous?.id ?? uid('sch');
     this.exec(
@@ -892,11 +923,89 @@ export class WorkbenchDB {
         now,
       ],
     );
-    this.saveSync();
     return { ...input, id, createdAt: previous?.createdAt ?? now, updatedAt: now };
   }
 
+  saveComparedScheme(input: ProcessingScheme, previous: ProcessingScheme | undefined, setId: string,
+    change: { before: HoldoutRun; after: HoldoutRun } | { undo: HoldoutRun; replacement: HoldoutRun; rollback?: HoldoutRun }) {
+    this.db.run('BEGIN');
+    let saved: ProcessingScheme;
+    try {
+      saved = this.writeScheme(input, previous);
+      if ('undo' in change) {
+        const original = change.undo;
+        const updated = change.replacement;
+        this.exec('UPDATE holdout_runs SET report = ? WHERE set_id = ? AND report = ?',
+          [JSON.stringify(updated), setId, JSON.stringify(original)]);
+        if (this.db.getRowsModified() !== 1) throw new Error('回测记录已变化。');
+        if (change.rollback) {
+          this.exec('INSERT INTO holdout_runs (set_id, report) VALUES (?, ?)', [setId, JSON.stringify(change.rollback)]);
+        }
+      } else {
+        change.after.batch!.templateId = saved.id;
+        for (const run of [change.before, change.after]) {
+          this.exec('INSERT INTO holdout_runs (set_id, report) VALUES (?, ?)', [setId, JSON.stringify(run)]);
+        }
+      }
+      this.db.run('COMMIT');
+    } catch (e) {
+      this.db.run('ROLLBACK');
+      throw e;
+    }
+    this.saveSync();
+    return saved;
+  }
+
+  listHoldouts(): HoldoutInfo[] {
+    return this.queryAll<{ info: string }>('SELECT info FROM holdouts ORDER BY rowid DESC')
+      .map(row => JSON.parse(row.info));
+  }
+
+  holdoutGuards(): Set<string> {
+    return new Set(this.queryAll<{ guards: string }>('SELECT guards FROM holdouts')
+      .flatMap(row => JSON.parse(row.guards) as string[]));
+  }
+
+  addHoldout(info: HoldoutInfo, cases: FrozenCase[]): void {
+    const guards = [...new Set(cases.flatMap(c => c.guards))];
+    this.exec('INSERT INTO holdouts (id, info, cases_json, guards) VALUES (?, ?, ?, ?)',
+      [info.id, JSON.stringify(info), JSON.stringify(cases), JSON.stringify(guards)]);
+    this.saveSync();
+  }
+
+  holdoutCases(id: string): FrozenCase[] {
+    const row = this.queryOne<{ cases_json: string }>('SELECT cases_json FROM holdouts WHERE id = ?', [id]);
+    return row ? JSON.parse(row.cases_json) : [];
+  }
+
+  holdoutRuns(id: string): HoldoutRun[] {
+    return this.queryAll<{ report: string }>('SELECT report FROM holdout_runs WHERE set_id = ? ORDER BY rowid DESC', [id])
+      .map(row => JSON.parse(row.report));
+  }
+
+  recordHoldout(id: string, report: HoldoutRun): void {
+    this.exec('INSERT INTO holdout_runs (set_id, report) VALUES (?, ?)', [id, JSON.stringify(report)]);
+    this.saveSync();
+  }
+
+  deleteHoldout(id: string): void {
+    this.exec('DELETE FROM holdout_runs WHERE set_id = ?', [id]);
+    this.exec('DELETE FROM holdouts WHERE id = ?', [id]);
+    this.saveSync();
+  }
+
+  lastBacktest(id: string): TestSummary | undefined {
+    const row = this.queryOne<{ v: string }>('SELECT v FROM app_settings WHERE k = ?', ['backtest:' + id]);
+    return row ? JSON.parse(row.v) : undefined;
+  }
+
+  saveBacktest(id: string, summary: TestSummary): void {
+    this.exec('INSERT OR REPLACE INTO app_settings (k, v) VALUES (?, ?)', ['backtest:' + id, JSON.stringify(summary)]);
+    this.saveSync();
+  }
+
   deleteScheme(schemeId: string): void {
+    this.exec('DELETE FROM app_settings WHERE k = ?', ['backtest:' + schemeId]);
     this.exec('DELETE FROM schemes WHERE id = ?', [schemeId]);
     this.saveSync();
   }

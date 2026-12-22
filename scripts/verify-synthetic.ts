@@ -1,4 +1,9 @@
+import type { ExamplePool } from '../shared/learning.js';
+import { groupMaterials, prepareBacktest } from '../server/engine/backtestPlan.js';
+import { runPairs } from '../server/backtest.js';
+import { shuffleMaterials, splitCount, summarize, type TestEvent, type TestPlan } from '../shared/backtest.js';
 import { once } from 'node:events';
+import { addExample, exampleDestination, prediction, type TemplateStats } from '../shared/learning.js';
 import { parseCapture } from '../shared/capture.js';
 import { createApp } from '../server/index.js';
 import { presets, type QuickRecord } from '../shared/quick.js';
@@ -598,6 +603,416 @@ async function main() {
     });
     assert.equal(denied.status, 403);
     assert.equal(denied.headers.get('access-control-allow-origin'), null);
+
+    console.log('17. Checking manual corrections, template examples and reviewed accuracy...');
+    const stats = async () => (await (await call('template-stats')).json() as TemplateStats).ticket;
+    const original = record.results[0];
+    const legacy: QuickRecord = {
+      ...record, id: 'legacy', mode: 'gemini', results: [
+        { ...original, noulProb: 0.8, verdictLabel: '是 (80%)' },
+        { ...record.results[1], choiceValue: '故障', verdictLabel: '故障' },
+        { ...record.results[2], scoreValue: 1.6, verdictLabel: '1.60 / 3' },
+      ],
+      reviews: { [original.ruleId]: '是 (80%)', [ruleId]: '咨询' },
+    };
+    local.saveQuick(legacy);
+    assert.deepEqual((await stats()).gemini, { total: 3, reviewed: 2, correct: 1, invalid: 0 });
+    const change = (ruleId: string, verdict: string) => call('quick/legacy', { ruleId, verdict }, 'PATCH');
+    assert.equal((await change(ruleId, '不存在的分类')).status, 400);
+    assert.equal((await change(legacy.results[2].ruleId, '2')).status, 200);
+    assert.equal((await change(original.ruleId, '否')).status, 200);
+    assert.equal((await change(original.ruleId, '否')).status, 200);
+    assert.deepEqual((await stats()).gemini, { total: 3, reviewed: 3, correct: 1, invalid: 0 });
+    local.saveQuick({ ...legacy, id: 'other', template: { ...template, id: saved.id } });
+    local.saveQuick({ ...legacy, id: 'freeform', reviews: { [ruleId]: '旧备注' } });
+    assert.deepEqual((await stats()).gemini, { total: 6, reviewed: 3, correct: 1, invalid: 1 });
+    assert.equal((await stats()).mock.reviewed, 0);
+    const learned = template.rules.map((rule, i) => {
+      const sample = {
+        id: 'ex' + i, sourceId: legacy.results[i].id, text: '联系 13812345678',
+        polarity: 'positive' as const, expected: ['否', '咨询', '2'][i], note: '用户仅询问进度',
+      };
+      const once = addExample(rule, sample);
+      assert.equal(addExample(once, { ...sample, note: '补充' }).examples.length, 1);
+      assert.throws(() => addExample(once, { ...sample, sourceId: 'another' }), /相同材料/);
+      return once;
+    });
+    const copy = local.saveScheme({ ...template, rules: template.rules.map((rule, i) => i === 1
+      ? { ...rule, examples: learned[i].examples.map(ex => ({ ...ex, sourceTemplateId: template.id })) }
+      : rule) });
+    const nextTarget = exampleDestination(local.listSchemes(), 'second-result', template.id, template.rules[0], '否');
+    assert.equal(nextTarget.target?.id, copy.id);
+    assert.equal(nextTarget.target?.rules.findIndex(nextTarget.compatible), 0);
+    const applied = learned.map(rule => local.createRule(batch.id, rule));
+    for (const rule of applied) {
+      const compiled = compileQuestions([rule]).questions[rule.key];
+      assert.ok(compiled.instructions.includes('期望答案'));
+      assert.ok(compiled.instructions.includes(rule.examples[0].expected!));
+      assert.ok(compiled.instructions.includes('用户仅询问进度'));
+      assert.ok(!compiled.instructions.includes('13812345678'));
+      assert.equal(rule.examples[0].text, '联系 13812345678');
+    }
+
+    const linked = local.listRules(batch.id).find(r => r.templateSource?.id === template.id)!;
+    const batchItems = local.listMaterialItems(batch.id);
+    const batchResults = batchItems.slice(0, 3).map((item, i) => ({
+      ...original, workspaceId: batch.id, itemId: item.id, ruleId: linked.id,
+      model: 'gemini-decision-2 (local-mock)', isTrial: i === 2, confidence: 0.99,
+    }));
+    local.saveDecisionResults(batchResults);
+    await call('workspaces/' + batch.id + '/reviews/bulk-approve', { minConfidence: 0.9 });
+    assert.deepEqual((await stats()).mock, { total: 2, reviewed: 0, correct: 0, invalid: 0 });
+    await call('workspaces/' + batch.id + '/reviews', {
+      itemId: batchItems[0].id, ruleId: linked.id, status: 'overridden',
+      overrideVerdict: prediction(linked, original) === '是' ? '否' : '是',
+    });
+    assert.deepEqual((await stats()).mock, { total: 2, reviewed: 1, correct: 0, invalid: 0 });
+    local.updateRule(linked.id, { instructions: '已独立调整' });
+    assert.equal((await stats()).mock.total, 0);
+
+    console.log('18. Checking independent template backtests and matched denominators...');
+    const replay = 'backtests/' + copy.id;
+    const planFor = async () => await (await call(replay)).json() as TestPlan;
+    assert.equal((await planFor()).samples.length, 0);
+    for (const [i, text] of ['A', 'B', 'C', 'D', 'A', '联系 13812345678', '工单 13812345678'].entries()) {
+      const row = await (await call('quick', { template: i === 1 ? copy : template, text, mode: 'mock' })).json() as QuickRecord;
+      await call('quick/' + row.id, { ruleId: row.results[1].ruleId, verdict: '故障' }, 'PATCH');
+    }
+    const plan = await planFor();
+    assert.equal(plan.samples.length, 4);
+    assert.equal(plan.skipped.duplicate, 1);
+    assert.ok(plan.skipped.used >= 3);
+    assert.equal(plan.examples, 1);
+    const historyBefore = local.listQuick();
+    const { pairs } = prepareBacktest(local, copy);
+    const emitted: TestEvent[] = [];
+    const fixed = summarize(plan, await runPairs(local, plan, pairs, {
+      id: 'controlled-test',
+      testConnection: async () => { throw new Error('unused'); },
+      evaluate: async ({ input, questions, model }) => {
+        const prompt = questions.q_0.instructions;
+        const after = prompt.includes('期望答案');
+        assert.equal(model, plan.model);
+        assert.ok(!prompt.includes('13812345678'));
+        assert.equal(after, prompt.includes('用户仅询问进度'));
+        if (input === 'D' && after) throw new Error('deliberate failure');
+        const correct = input === 'C' || (input === 'A' ? after : !after);
+        return { model, inputTokens: 1, outputTokens: 0, answers: {
+          q_0: { type: 'choice', choice: correct ? '故障' : '咨询', confidence: 0.99 },
+        } };
+      },
+    }, new AbortController().signal, event => emitted.push(event)));
+    assert.equal(emitted.length, 4);
+    assert.deepEqual([fixed.before, fixed.after, fixed.paired, fixed.failed, fixed.improved, fixed.regressed], [2, 2, 3, 1, 1, 1]);
+    const ids = plan.samples.slice(0, 2).map(s => s.id);
+    assert.equal((await call(replay, { revision: 'old', ids })).status, 409);
+    assert.equal((await call(replay, { revision: plan.revision, ids: [original.id] })).status, 400);
+    const streamed = await call(replay, { revision: plan.revision, ids });
+    const events = (await streamed.text()).trim().split('\n').map(line => JSON.parse(line) as TestEvent);
+    assert.equal(events.length, 3);
+    assert.equal((await planFor()).last?.paired, 2);
+    assert.deepEqual(local.listQuick(), historyBefore);
+
+    const linkedBatch = local.createWorkspace('回测用', '');
+    const [heldOut] = local.insertMaterialItems(linkedBatch.id, 'sample', tickets.items.slice(0, 1));
+    await call('workspaces/' + linkedBatch.id + '/apply-scheme', copy);
+    const testRunner = new BatchRunner(local);
+    testRunner.startBatch(linkedBatch.id, 'force');
+    await testRunner.waitForIdle();
+    const category = local.listRules(linkedBatch.id).find(r => r.questionType === 'choice')!;
+    local.saveHumanReview({ workspaceId: linkedBatch.id, itemId: heldOut.id, ruleId: category.id,
+      status: 'overridden', overrideVerdict: '咨询', note: '' });
+    assert.equal((await planFor()).samples.filter(s => s.source === 'batch').length, 1);
+    const batchPool = await (await call(replay + '?pool=1')).json() as TestPlan;
+    const batchSample = batchPool.samples.find(s => s.source === 'batch')!;
+    const reservedBatch = await call(replay + '/sets', { name: '批量复核', ids: [batchSample.id], revision: batchPool.revision });
+    assert.equal(reservedBatch.status, 201);
+    assert.equal((await call('rules/' + category.id + '/examples', {
+      sourceItemId: heldOut.id, text: '节选', polarity: 'positive',
+    })).status, 409);
+    const examplesFor = async (path: string) => await (await call(path + '/examples')).json() as ExamplePool;
+    assert.ok(!(await examplesFor(replay)).samples.some(s => s.id === batchSample.id));
+    const batchSet = await reservedBatch.json() as { id: string };
+    await call(replay + '/sets/' + batchSet.id, undefined, 'DELETE');
+    assert.ok((await examplesFor(replay)).samples.some(s => s.id === batchSample.id && s.expected === '咨询'));
+    local.updateWorkspace(linkedBatch.id, { cloudConfig: { ...linkedBatch.cloudConfig, includePrimaryText: false } });
+    assert.equal((await planFor()).skipped.unavailable, 1);
+    local.saveSettings({ adapterMode: 'gemini', geminiApiKey: '' });
+    const cloudPlan = await planFor();
+    assert.equal((await call(replay, { revision: cloudPlan.revision, ids })).status, 400);
+
+    console.log('19. Reserving independent samples and tracking full template reruns...');
+    local.saveSettings({ adapterMode: 'mock' });
+    const readPlan = async (path: string) => await (await call(path)).json() as TestPlan;
+    assert.ok((await readPlan('backtests/ticket?pool=1')).samples.length);
+    const pool = await readPlan(replay + '?pool=1');
+    assert.ok(pool.samples.every(s => s.materialGroup));
+    const selection = { name: '留出工单', revision: pool.revision, ids: pool.samples.slice(0, 2).map(s => s.id) };
+    assert.equal(selection.ids.length, 2);
+    const sets = replay + '/sets';
+    assert.equal((await call(sets, { ...selection, ids: ['unknown'] })).status, 400);
+    const savedSet = await call(sets, selection);
+    assert.equal(savedSet.status, 201);
+    const { id: setId } = await savedSet.json() as { id: string };
+    assert.equal((await call(sets, selection)).status, 409);
+    assert.ok((await planFor()).skipped.reserved! >= 2);
+    const readSet = () => readPlan(replay + '?set=' + setId);
+    const first = await readSet();
+    assert.deepEqual(first.samples, pool.samples.slice(0, 2));
+    const execute = (revision: string, ids = selection.ids) => call(replay, { setId, revision, ids });
+    assert.equal((await execute(first.revision, selection.ids.slice(1))).status, 400);
+    const output = (await (await execute(first.revision)).text()).trim().split('\n').map(s => JSON.parse(s) as TestEvent);
+    assert.equal(output.length, 3);
+    assert.ok('report' in output[2]);
+    assert.equal(output[2].revision, (await readSet()).revision);
+    assert.ok(output.slice(0, 2).every(e => 'result' in e && e.result.after && !e.result.before));
+    assert.equal((await execute(first.revision)).status, 409);
+    const example = copy.rules[1].examples[0];
+    for (const ex of [{ ...example, text: 're-evaluated', sourceId: 'new-result',
+      sourceItemId: historyBefore.find(q => q.results.some(r => r.id === selection.ids[0]))!.id },
+      { ...example, text: 'edited', sourceId: selection.ids[0] },
+      { ...example, sourceId: undefined, text: ' ' + first.samples[0].preview + ' ' }]) {
+      assert.equal((await call('schemes', { ...copy, editId: copy.id, rules: [{ ...copy.rules[1], examples: [ex] }] })).status, 409);
+    }
+    local.deleteQuick(historyBefore.find(q => q.results.some(r => r.id === selection.ids[0]))!.id);
+    const changed = local.saveScheme({ ...copy, rules: copy.rules.map((r, index) => index !== 1 ? r : {
+      ...r, instructions: '请按照新标准分类', examples: [...r.examples, { ...example, text: '新材料', sourceId: 'new' }],
+    }) }, copy);
+    const second = await readSet();
+    assert.deepEqual(second.samples, first.samples);
+    assert.equal(second.runs?.length, 1);
+    assert.equal(second.examples, first.examples + 1);
+    await (await execute(second.revision)).text();
+    const runs = (await readSet()).runs!;
+    assert.equal(runs.length, 2);
+    assert.notEqual(runs[0].version, runs[1].version);
+    assert.equal(runs[0].correct, first.samples.filter(s => runs[0].predictions[s.id] === s.expected).length);
+    local.saveScheme({ ...changed, rules: [] }, changed);
+    const blocked = await readSet();
+    assert.ok(blocked.blocked);
+    assert.equal((await execute(blocked.revision)).status, 400);
+    assert.equal((await call(sets + '/' + setId, undefined, 'DELETE')).status, 200);
+    assert.equal(local.holdoutRuns(setId).length, 0);
+    assert.equal(local.holdoutGuards().size, 0);
+
+    console.log('20. Splitting reviewed materials with custom holdout percentages...');
+    assert.equal(splitCount(10, 20), 2);
+    assert.equal(splitCount(10, 35), 4);
+    assert.equal(splitCount(3, 1), 1);
+    assert.equal(splitCount(3, 99), 2);
+    assert.equal(splitCount(1, 20), 0);
+    assert.equal(splitCount(0, 20), 0);
+    for (const value of [0, 100, 2.1, NaN]) assert.equal(splitCount(10, value), 0);
+    const grouped = [['a'], ['b'], ['a', 'b'], ['c'], ['d']].map((guards, i) => ({
+      guards, sample: { ...pool.samples[0], id: String(i) },
+    }));
+    groupMaterials(grouped);
+    const questions = grouped.map(p => p.sample);
+    assert.equal(new Set(questions.slice(0, 3).map(q => q.materialGroup)).size, 1);
+    const order = shuffleMaterials(questions, () => 0);
+    assert.equal(order.length, 3);
+    assert.equal(new Set(order).size, 3);
+    assert.notEqual(order[0], questions[0].materialGroup);
+    assert.equal(shuffleMaterials(questions, () => 0.999)[0], questions[0].materialGroup);
+
+    console.log('21. Bulk learning from reviewed text while protecting independent sets...');
+    const personalTemplate = local.saveScheme({ ...template, name: '批量积累' });
+    const path = 'backtests/' + personalTemplate.id;
+    const review = async (text: string, answer: string, source = personalTemplate) => {
+      const q = await (await call('quick', { template: source, text, mode: 'mock' })).json() as QuickRecord;
+      for (const [i, verdict] of [answer, '咨询'].slice(0, Math.min(q.results.length, 2)).entries()) {
+        assert.ok((await call('quick/' + q.id, { ruleId: q.results[i].ruleId, verdict }, 'PATCH')).ok);
+      }
+      return q;
+    };
+    const reserved = await review('独立材料', '是');
+    await review('批量学习 13812345678', '否');
+    await review('批量学习  13812345678', '否');
+    await review('意见不一', '否');
+    await review('意见不一', '是');
+    const stale = await examplesFor(path);
+    const available = await readPlan(path + '?pool=1');
+    const hold = await call(path + '/sets', { revision: available.revision, name: '保留一份', ids: [reserved.results[0].id] });
+    assert.equal(hold.status, 201);
+    const submit = (revision: string, ids: string[]) => call(path + '/examples', { revision, ids });
+    assert.equal((await submit(stale.revision, [reserved.results[1].id])).status, 409);
+    const eligible = await examplesFor(path);
+    assert.equal(eligible.skipped.reserved, 2);
+    assert.equal(eligible.skipped.conflict, 2);
+    assert.equal(eligible.samples.length, 3);
+    assert.ok(!JSON.stringify(eligible).includes('13812345678'));
+    const selectedExamples = eligible.samples.filter(s => s.text.startsWith('批量学习')).map(s => s.id);
+    assert.equal(selectedExamples.length, 2);
+    assert.equal((await submit(eligible.revision, [...selectedExamples, reserved.results[1].id])).status, 400);
+    assert.equal((await examplesFor(path)).revision, eligible.revision);
+    const savedExamples = await submit(eligible.revision, [...selectedExamples, ...selectedExamples]);
+    assert.ok(savedExamples.ok);
+    const updated = local.listSchemes().find(t => t.id === personalTemplate.id)!;
+    assert.deepEqual(updated.rules.map(r => r.examples.map(e => e.expected)), [['否'], ['咨询'], []]);
+    assert.equal(updated.rules[0].examples[0].polarity, 'negative');
+    assert.equal((await examplesFor(path)).samples.length, 1);
+    assert.equal((await submit(eligible.revision, selectedExamples)).status, 409);
+    const builtin = presets.find(t => t.id === 'risk')!;
+    const risk = await review('批量风险材料', '否', builtin);
+    const builtinPath = 'backtests/risk';
+    const beforeCopy = await examplesFor(builtinPath);
+    assert.ok(beforeCopy.create);
+    assert.ok((await call(builtinPath + '/examples', { revision: beforeCopy.revision, ids: [risk.results[0].id] })).ok);
+    assert.equal((await examplesFor(builtinPath)).create, false);
+    assert.equal(builtin.rules[0].examples.length, 0);
+
+    console.log('22. Comparing staged examples on identical holdouts and undoing only that batch...');
+    const target = local.saveScheme({ ...builtin, name: '对照测试' });
+    const endpoint = 'backtests/' + target.id;
+    const words = 'amber cedar violet cobalt peach';
+    const testRow = await review(words, '否', target);
+    const learnRow = await review(words + ' training', '是', target);
+    const testPool = await readPlan(endpoint + '?pool=1');
+    const testIds = [testRow.results[0].id];
+    const set = await (await call(endpoint + '/sets', {
+      name: '自动对照', ids: testIds, revision: testPool.revision,
+    })).json() as { id: string };
+    const holdoutPlan = () => readPlan(endpoint + '?set=' + set.id);
+    const compareBody = { ids: testIds, setId: set.id, revision: (await holdoutPlan()).revision,
+      batch: { ids: [learnRow.results[0].id], revision: (await examplesFor(endpoint)).revision } };
+    assert.equal((await call(endpoint, { ...compareBody, batch: { ...compareBody.batch, ids: testIds } })).status, 409);
+    assert.equal((await holdoutPlan()).runs?.length, 0);
+    const stream = await call(endpoint, compareBody);
+    const compared = (await stream.text()).trim().split('\n').map(line => JSON.parse(line) as TestEvent);
+    assert.equal(compared.length, 3);
+    assert.ok('report' in compared[2] && compared[2].saved?.id === target.id);
+    const [after, before] = (await holdoutPlan()).runs!;
+    assert.equal(after.batch?.id, before.baselineFor);
+    assert.deepEqual([before.correct, after.correct], [1, 0]);
+    assert.equal(after.batch?.effects?.[0].correct, 1);
+    assert.deepEqual(Object.keys(after.predictions), testIds);
+    assert.deepEqual(Object.keys(before.predictions), testIds);
+    assert.equal((await call(endpoint, compareBody)).status, 409);
+    const rollback = () => call(endpoint + '/sets/' + set.id + '/undo', { batchId: after.batch!.id });
+    const appliedBatch = local.listSchemes().find(t => t.id === target.id)!;
+    const addedExample = appliedBatch.rules[0].examples[0];
+    local.saveScheme({ ...target, rules: [{ ...target.rules[0], examples: [{ ...addedExample, text: '人工修改' }] }] }, appliedBatch);
+    assert.equal((await rollback()).status, 409);
+    const extra = { ...addedExample, id: 'another', sourceId: 'another', text: '单独添加的示例' };
+    local.saveScheme({ ...target, name: '保留改名', rules: [{ ...target.rules[0], examples: [extra, addedExample] }] }, appliedBatch);
+    assert.equal((await rollback()).status, 200);
+    const restored = local.listSchemes().find(t => t.id === target.id)!;
+    assert.equal(restored.name, '保留改名');
+    assert.deepEqual(restored.rules[0].examples, [extra]);
+    assert.ok((await holdoutPlan()).runs?.[0].batch?.undone);
+    assert.equal((await rollback()).status, 409);
+
+    const presetPath = 'backtests/priority';
+    const priority = presets.find(t => t.id === 'priority')!;
+    const priorityRows: string[] = [];
+    for (const text of ['日程评估', '预算评估']) {
+      const q = await (await call('quick', { template: priority, text, mode: 'mock' })).json() as QuickRecord;
+      await call('quick/' + q.id, { ruleId: q.results[0].ruleId, verdict: '2' }, 'PATCH');
+      priorityRows.push(q.results[0].id);
+    }
+    const presetSet = await (await call(presetPath + '/sets', { name: '优先级测试',
+      ids: [priorityRows[0]], revision: (await readPlan(presetPath + '?pool=1')).revision })).json() as { id: string };
+    const presetPlan = await readPlan(presetPath + '?set=' + presetSet.id);
+    await (await call(presetPath, { setId: presetSet.id, revision: presetPlan.revision, ids: [priorityRows[0]],
+      batch: { ids: [priorityRows[1]], revision: (await examplesFor(presetPath)).revision } })).text();
+    const firstBatch = local.holdoutRuns(presetSet.id)[0].batch!;
+    const personalPath = 'backtests/' + firstBatch.templateId;
+    assert.ok((await call(personalPath + '/sets/' + presetSet.id + '/undo', { batchId: firstBatch.id })).ok);
+    assert.equal((await examplesFor(presetPath)).create, false);
+    assert.ok((await examplesFor(personalPath)).samples.some(s => s.id === priorityRows[1]));
+
+    console.log('23. Isolating individual effects and preserving beneficial examples...');
+    const mixed = local.saveScheme({ ...builtin, name: '逐条分析' });
+    const mixedPath = 'backtests/' + mixed.id;
+    const cases = ['oak apple plum lemon lime', 'spring summer winter fall snow', 'mars venus earth saturn mercury'];
+    const tests: string[] = [];
+    const additions: string[] = [];
+    for (const [i, text] of cases.entries()) {
+      tests.push((await review(text, i === 2 ? '是' : '否', mixed)).results[0].id);
+      additions.push((await review(text + ' sample', '是', mixed)).results[0].id);
+    }
+    const mixedSet = await (await call(mixedPath + '/sets', {
+      name: '逐条对照', ids: tests, revision: (await readPlan(mixedPath + '?pool=1')).revision,
+    })).json() as { id: string };
+    const runMixed = async (ids: string[]) => {
+      const response = await call(mixedPath, { ids: tests, setId: mixedSet.id,
+        revision: (await readPlan(mixedPath + '?set=' + mixedSet.id)).revision,
+        batch: { ids, revision: (await examplesFor(mixedPath)).revision, analyze: true } });
+      assert.ok(response.ok);
+      return (await response.text()).trim().split('\n').map(line => JSON.parse(line) as TestEvent);
+    };
+    const eventsMixed = await runMixed(additions);
+    assert.equal(eventsMixed.filter(e => 'analyzing' in e).length, 3);
+    const [full, prior] = local.holdoutRuns(mixedSet.id);
+    assert.deepEqual([prior.correct, full.correct], [2, 1]);
+    const effects = full.batch!.effects!;
+    assert.equal(effects.length, 3);
+    assert.equal(effects.filter(e => e.correct === 2).length, 2);
+    const useful = effects.find(e => e.correct === 0)!;
+    assert.equal(useful.changes[0].id, tests[2]);
+    const undoOne = (exampleId: string) => call(mixedPath + '/sets/' + mixedSet.id + '/undo', {
+      batchId: full.batch!.id, exampleId,
+    });
+    assert.equal((await undoOne('other-batch')).status, 409);
+    for (const effect of effects.filter(e => e.correct === 2)) {
+      assert.ok((await undoOne(effect.id)).ok);
+      assert.equal((await undoOne(effect.id)).status, 409);
+    }
+    const kept = local.listSchemes().find(t => t.id === mixed.id)!.rules[0].examples;
+    assert.deepEqual(kept.map(e => e.id), [useful.id]);
+    const partial = local.holdoutRuns(mixedSet.id)[0].batch!;
+    assert.equal(partial.effects?.filter(e => e.removed).length, 2);
+    assert.ok(!partial.undone);
+    assert.ok((await call(mixedPath + '/sets/' + mixedSet.id + '/undo', { batchId: partial.id })).ok);
+    const gain = await runMixed([additions[2]]);
+    assert.ok(!gain.some(e => 'analyzing' in e));
+    const gained = local.holdoutRuns(mixedSet.id)[0];
+    assert.equal(gained.batch?.effects, undefined);
+
+    console.log('24. Removing negative examples and comparing three complete runs...');
+    const currentPlan = () => readPlan(mixedPath + '?set=' + mixedSet.id);
+    const removeNegative = async (batch: NonNullable<typeof gained.batch>, ids = tests) => call(mixedPath, {
+      ids, setId: mixedSet.id, revision: (await currentPlan()).revision,
+      removeNegative: { batchId: batch.id, digest: batch.digest },
+    });
+    assert.equal((await removeNegative(gained.batch!)).status, 409);
+    const undoMixed = (batchId: string, exampleId?: string) => call(mixedPath + '/sets/' + mixedSet.id + '/undo',
+      { batchId, exampleId });
+    assert.ok((await undoMixed(gained.batch!.id)).ok);
+    await runMixed(additions);
+    const [allAdded, originalScore] = local.holdoutRuns(mixedSet.id);
+    const mixedBatch = allAdded.batch!;
+    assert.equal((await removeNegative(mixedBatch, tests.slice(1))).status, 400);
+    assert.equal((await removeNegative({ ...mixedBatch, digest: 'stale' })).status, 409);
+    const loaded = () => local.listSchemes().find(t => t.id === mixed.id)!;
+    const untouched = loaded();
+    local.saveScheme({ ...untouched, rules: untouched.rules.map(r => ({ ...r, instructions: 'changed' })) }, untouched);
+    assert.equal((await removeNegative(mixedBatch)).status, 409);
+    local.saveScheme(untouched, loaded());
+    assert.equal(loaded().rules[0].examples.length, 3);
+    const response = await removeNegative(mixedBatch);
+    const rerun = (await response.text()).trim().split('\n').map(line => JSON.parse(line) as TestEvent);
+    assert.equal(rerun.filter(e => 'result' in e).length, tests.length);
+    const [finalScore, revised, baselineScore] = local.holdoutRuns(mixedSet.id);
+    assert.equal(finalScore.rollback?.batchId, mixedBatch.id);
+    assert.equal(finalScore.rollback?.removed, 2);
+    assert.deepEqual([baselineScore.correct, revised.correct, finalScore.correct], [2, 1, 3]);
+    assert.deepEqual(baselineScore, originalScore);
+    assert.deepEqual(revised.predictions, allAdded.predictions);
+    assert.equal(revised.batch!.effects?.filter(e => e.removed).length, 2);
+    assert.deepEqual(loaded().rules[0].examples.map(e => e.sourceId), [additions[2]]);
+    assert.equal((await removeNegative(revised.batch!)).status, 409);
+    assert.ok((await undoMixed(mixedBatch.id)).ok);
+    await runMixed(additions);
+    const nextBatch = local.holdoutRuns(mixedSet.id)[0].batch!;
+    assert.ok((await undoMixed(nextBatch.id, nextBatch.effects!.find(e => e.correct === 2)!.id)).ok);
+    const remainingBatch = local.holdoutRuns(mixedSet.id)[0].batch!;
+    assert.equal((await removeNegative(nextBatch)).status, 409);
+    const lastResponse = await removeNegative(remainingBatch);
+    await lastResponse.text();
+    assert.deepEqual(local.holdoutRuns(mixedSet.id)[0].rollback,
+      { batchId: nextBatch.id, removed: 1, previouslyRemoved: 1 });
+    assert.deepEqual(loaded().rules[0].examples.map(e => e.sourceId), [additions[2]]);
   } finally {
     server.close();
     local.flush();

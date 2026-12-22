@@ -1,8 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import type { DecisionResult, DecisionRule, HumanReview, MaterialItem } from '../../shared/types';
+import type { DecisionResult, DecisionRule, HumanReview, MaterialItem, ProcessingScheme } from '../../shared/types';
+import { presets } from '../../shared/quick';
+import { answers, prediction, reviewedAnswer } from '../../shared/learning';
+import { LearnExample } from './LearnExample';
 import { api } from '../api';
 
 interface Props {
+  schemes: ProcessingScheme[];
   workspaceId: string;
   items: MaterialItem[];
   rules: DecisionRule[];
@@ -14,6 +18,7 @@ interface Props {
 
 export const StepReviewExport: React.FC<Props> = ({
   workspaceId,
+  schemes,
   items,
   rules,
   results,
@@ -186,6 +191,7 @@ export const StepReviewExport: React.FC<Props> = ({
     try {
       const sampleText = `${item.title}: ${item.primaryText}`.slice(0, 260);
       await api.addRuleExample(rule.id, {
+        sourceItemId: item.id,
         polarity,
         text: sampleText,
         note: '来自人工复核反哺',
@@ -194,6 +200,8 @@ export const StepReviewExport: React.FC<Props> = ({
       setNotice(
         `已将该条目加入「${rule.name}」的${polarity === 'positive' ? '正例' : '反例'}示范，规则版本已自动递增，回到「批量执行」可一键增量重评。`,
       );
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
     }
@@ -430,6 +438,11 @@ export const StepReviewExport: React.FC<Props> = ({
                     const res = resultMap.get(key);
                     const rev = reviewMap.get(key);
                     const isEditing = editingKey === key;
+                    const source = rule.templateSource;
+                    const template = source && [...schemes, ...presets].find(t => t.id === source.id);
+                    const expected = res && rev && !rev.automatic && rev.status !== 'flagged'
+                      ? reviewedAnswer(rule, res, rev.status === 'approved' ? res.verdictLabel : rev.overrideVerdict)
+                      : undefined;
 
                     return (
                       <div
@@ -446,7 +459,9 @@ export const StepReviewExport: React.FC<Props> = ({
                         <div className="space-between" style={{ flexWrap: 'wrap', gap: 6 }}>
                           <div className="row" style={{ fontSize: 13, flexWrap: 'wrap' }}>
                             <strong>{rule.name}</strong>
-                            <span>AI：{res ? res.verdictLabel : '未评估'}</span>
+                            <span>AI：{res ? (source && rule.questionType === 'score'
+                              ? res.verdictLabel.split(' (')[0] + ' · 按 ' + prediction(rule, res) + ' 分统计'
+                              : res.verdictLabel) : '未评估'}</span>
                             {res && (
                               <span
                                 className={`badge ${
@@ -458,7 +473,7 @@ export const StepReviewExport: React.FC<Props> = ({
                             )}
                             {rev && (
                               <span className="badge badge-blue">
-                                人工：{rev.status === 'overridden' ? `改判为 ${rev.overrideVerdict}` : '已确认通过'}
+                                {rev.automatic ? '批量确认 · 未计入准确率' : rev.status === 'overridden' ? `人工改判为 ${rev.overrideVerdict}` : '人工已确认'}
                                 {rev.note ? `（${rev.note}）` : ''}
                               </span>
                             )}
@@ -476,7 +491,7 @@ export const StepReviewExport: React.FC<Props> = ({
                               disabled={saving || !res}
                               onClick={() => {
                                 setEditingKey(isEditing ? null : key);
-                                setOverrideVal(rev?.overrideVerdict || res?.verdictLabel || '');
+                                setOverrideVal(source ? expected ?? '' : rev?.overrideVerdict || res?.verdictLabel || '');
                                 setNoteVal(rev?.note || '');
                               }}
                             >
@@ -501,15 +516,22 @@ export const StepReviewExport: React.FC<Props> = ({
                           </div>
                         </div>
 
+                        {res && expected && source && template && !isEditing && <LearnExample
+                          source={template} sourceId={res.id} sourceItemId={item.id} rule={{ ...rule, key: source.key }} material={item.primaryText}
+                          expected={expected} schemes={schemes} onSaved={onReviewed} reason={rev?.note}/>}
                         {isEditing && (
                           <div className="row">
-                            <input
+                            {source ? <select aria-label="正确答案" className="select" style={{ flex: 1 }}
+                              value={overrideVal} onChange={e => setOverrideVal(e.target.value)}>
+                              <option value="">选择正确答案</option>
+                              {answers(rule).map(answer => <option key={answer}>{answer}</option>)}
+                            </select> : <input
                               className="input"
                               style={{ flex: 1 }}
                               placeholder="输入人工最终结论..."
                               value={overrideVal}
                               onChange={(e) => setOverrideVal(e.target.value)}
-                            />
+                            />}
                             <input
                               className="input"
                               style={{ flex: 1 }}

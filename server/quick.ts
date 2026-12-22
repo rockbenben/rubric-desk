@@ -1,3 +1,4 @@
+import { reviewedAnswer } from '../shared/learning.js';
 import { Router } from 'express';
 import type { ContentBlock, DecisionRule } from '../shared/types.js';
 import type { QuickInput, QuickRecord } from '../shared/quick.js';
@@ -26,7 +27,9 @@ export function quickRouter(db: WorkbenchDB) {
     const record = db.getQuick(req.params.id);
     if (!record) return res.status(404).json({ error: '记录已删除' });
     const { ruleId, verdict } = req.body;
-    if (!record.results.some(r => r.ruleId === ruleId) || typeof verdict !== 'string' || !verdict.trim()) {
+    const index = record.results.findIndex(r => r.ruleId === ruleId);
+    if (index < 0 || typeof verdict !== 'string' ||
+        !reviewedAnswer(record.template.rules[index], record.results[index], verdict)) {
       return res.status(400).json({ error: '请选择有效结论' });
     }
     record.reviews[ruleId] = verdict.trim();

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
+import { answers, exampleLabel } from '../../shared/learning';
 import { question, type Rule, type Template } from '../../shared/quick';
 
 function optionsText(rule: Rule) {
@@ -24,6 +25,7 @@ export function TemplateEditor({ initial, onSave, close }: {
     try {
       setSaving(true);
       if (!name.trim() || !rows.some(row => row.rule.enabled)) throw new Error('请填写模板名称并启用至少一个问题。');
+      const keys = new Set<string>();
       const rules = rows.map(({ rule, options }, index) => {
         const lines = options.split('\n').map(line => line.trim()).filter(Boolean);
         const categories = Object.fromEntries(lines.map(line => {
@@ -34,12 +36,19 @@ export function TemplateEditor({ initial, onSave, close }: {
         if (rule.questionType === 'choice' && (Object.keys(categories).length < 2 ||
           Object.keys(categories).length !== lines.length || '' in categories)) throw new Error('请填写至少两个不同的分类。');
         if (rule.questionType === 'score' && lines.length < 2) throw new Error('请填写至少两个评分等级。');
-        return {
+        let key = rule.key;
+        while (!key || keys.has(key)) key = 'q_' + crypto.randomUUID().slice(0, 8);
+        keys.add(key);
+        const updated = {
           ...rule, name: rule.name.trim() || rule.instructions.trim().slice(0, 32),
-          key: 'q_' + (index + 1),
+          key,
           choiceCriteria: rule.questionType === 'choice' ? categories : undefined,
           scoreCriteria: rule.questionType === 'score' ? lines : undefined,
         };
+        if (updated.examples.some(ex => ex.expected !== undefined && !answers(updated).includes(ex.expected))) {
+          throw new Error('问题 ' + (index + 1) + ' 有示例不符合新的选项，请移除或调整示例。');
+        }
+        return updated;
       });
       await onSave({ ...initial, name: name.trim(), description: description.trim(), rules });
       close();
@@ -63,7 +72,8 @@ export function TemplateEditor({ initial, onSave, close }: {
             <label><input type="checkbox" checked={rule.enabled} onChange={e => update({ enabled: e.target.checked })}/>问题 {i + 1}</label>
             <select className="select" aria-label="题型" value={rule.questionType} onChange={e => {
               const type = e.target.value as Rule['questionType'];
-              update({ questionType: type }, type === 'score' ? '0 不符合\n1 部分符合\n2 完全符合' : '');
+              if (rule.examples.length && !confirm('切换题型会清除本问题的旧示例，继续吗？')) return;
+              update({ questionType: type, examples: [] }, type === 'score' ? '0 不符合\n1 部分符合\n2 完全符合' : '');
             }}><option value="noul">是非判断</option><option value="choice">分类判断</option><option value="score">评分判断</option></select>
             <button type="button" className="plain" aria-label="删除问题" disabled={rows.length === 1}
               onClick={() => setRows(rows.filter((_, j) => j !== i))}><Trash2 size={16}/></button>
@@ -80,12 +90,20 @@ export function TemplateEditor({ initial, onSave, close }: {
             <input key={key} aria-label={key} className="input" value={rule.noulCriteria![key]}
               onChange={e => update({ noulCriteria: { ...rule.noulCriteria!, [key]: e.target.value } })}/>)}
           {rule.examples.length > 0 && <details><summary>随问题发送的示例（{rule.examples.length}）</summary>
-            {rule.examples.map(ex => <p key={ex.id}>{ex.polarity === 'positive' ? '正例' : '反例'} · {ex.text} {ex.note}</p>)}</details>}
+            {rule.examples.map(ex => <div className="learn-form" key={ex.id}>
+              <div className="desk-line"><b>{exampleLabel(ex)}</b>
+                <button type="button" className="plain" onClick={() =>
+                  update({ examples: rule.examples.filter(e => e !== ex) })}>移除示例</button></div>
+              <textarea className="textarea" required aria-label="示例材料" value={ex.text} onChange={e =>
+                update({ examples: rule.examples.map(x => x === ex ? { ...x, text: e.target.value } : x) })}/>
+              <input className="input" aria-label="判断依据" value={ex.note ?? ''} placeholder="判断依据" onChange={e =>
+                update({ examples: rule.examples.map(x => x === ex ? { ...x, note: e.target.value } : x) })}/>
+            </div>)}</details>}
         </section>;
       })}
       {error && <p role="alert">{error}</p>}
       <div className="desk-line">
-        <button type="button" className="btn" onClick={() => setRows([...rows, { rule: question(''), options: '' }])}><Plus size={16}/>添加问题</button>
+        <button type="button" className="btn" onClick={() => setRows([...rows, { rule: { ...question(''), key: 'q_' + crypto.randomUUID().slice(0, 8) }, options: '' }])}><Plus size={16}/>添加问题</button>
         <button className="btn btn-primary" disabled={saving}>保存模板</button>
       </div>
     </form>

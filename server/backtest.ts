@@ -1,0 +1,231 @@
+import { analyzeExamples } from './engine/exampleEffects.js';
+import { batchDigest, examplePool, stageUndo } from './engine/bulkExamples.js';
+import { Router } from 'express';
+import { fixedPlan, freeze, holdoutRevision, report } from './engine/holdout.js';
+import { uid, type WorkbenchDB } from './db.js';
+import { presets } from '../shared/quick.js';
+import { answers, prediction } from '../shared/learning.js';
+import { summarize, type TestEvent, type TestPlan, type TestResult } from '../shared/backtest.js';
+import { createAdapter } from './engine/batchRunner.js';
+import { personal, prepareBacktest, redact, type Pair } from './engine/backtestPlan.js';
+import { compileQuestions, normalizeAnswer } from './engine/questionBuilder.js';
+import type { DecisionModelAdapter } from './adapters/base.js';
+import { DailyQuotaReachedError, QuotaRateLimiter } from './adapters/geminiDecision.js';
+
+function quotaLimiter(db: WorkbenchDB, plan: TestPlan) {
+  const settings = db.getSettings();
+  const usage = db.getUsageTotals();
+  return plan.mode === 'gemini' ? new QuotaRateLimiter({
+    rpm: settings.rpm, tpm: settings.tpm, rpd: settings.rpd,
+    initialDailyRequests: usage.todayRequests, initialQuotaDay: usage.quotaDay,
+  }) : undefined;
+}
+
+export async function runPairs(db: WorkbenchDB, plan: TestPlan, pairs: Pair[], adapter: DecisionModelAdapter,
+  signal: AbortSignal, emit: (event: TestEvent) => void, limiter = quotaLimiter(db, plan)) {
+  const results: TestResult[] = [];
+  for (const { rule, input, sample } of pairs) {
+    signal.throwIfAborted();
+    const result: TestResult = { id: sample.id };
+    try {
+      // Separate requests prevent the baseline from seeing the other prompt's examples.
+      const sides = plan.holdout ? ['after'] as const : ['before', 'after'] as const;
+      for (const side of sides) {
+        const current = {
+          ...rule, key: 'q_0', id: sample.id, workspaceId: '', version: 1, createdAt: '', updatedAt: '',
+          examples: side === 'before' ? rule.examples.filter(e => !personal(e)) : rule.examples,
+        };
+        const { questions } = compileQuestions([current]);
+        questions.q_0.instructions = redact(questions.q_0.instructions);
+        const estimate = limiter?.estimateTokens(input, questions);
+        const reservation = estimate && limiter
+          ? await limiter.acquire(estimate.tokens, { shouldStop: () => signal.aborted }) : null;
+        signal.throwIfAborted();
+        const response = await adapter.evaluate({ model: plan.model, input, questions,
+          signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]) });
+        db.addUsage(response.inputTokens);
+        limiter?.reconcile(reservation ?? null, response.inputTokens, estimate?.chars);
+        signal.throwIfAborted();
+        const answer = response.answers.q_0;
+        if (!answer || answer.type !== rule.questionType ||
+          (answer.type === 'noul' && !(Number.isFinite(answer.noul) && answer.noul! >= 0 && answer.noul! <= 1)) ||
+          (answer.type === 'score' && !(Number.isFinite(answer.score) && answer.score! >= 0 &&
+            answer.score! <= answers(rule).length - 1))) throw new Error('无效结果');
+        const normalized = normalizeAnswer({ rule: current, answer, workspaceId: '', itemId: sample.id,
+          model: response.model, inputTokens: response.inputTokens, isTrial: false });
+        const value = prediction(rule, normalized);
+        if (!answers(rule).includes(value)) throw new Error('答案不在量表中');
+        result[side] = value;
+      }
+    } catch (e) {
+      signal.throwIfAborted();
+      if (e instanceof DailyQuotaReachedError) throw new Error('已达今日配额上限，回测已停止。');
+      const status = (e as { status?: number }).status;
+      if (status === 401 || status === 403 || status === 429) throw new Error('云端鉴权或配额受限，请检查设置。');
+      result.error = plan.holdout ? '未取得有效答案' : '未取得有效配对';
+    }
+    results.push(result);
+    emit({ result });
+  }
+  return results;
+}
+
+export function backtestRouter(db: WorkbenchDB) {
+  const router = Router();
+  let running = false;
+  const find = (id: string) => [...db.listSchemes(), ...presets].find(t => t.id === id);
+  router.all('/:id/examples', (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'POST') return res.sendStatus(405);
+    const template = find(req.params.id);
+    if (!template) return res.status(404).json({ error: '模板已删除。' });
+    const pool = examplePool(db, template);
+    if (!pool) return res.status(409).json({ error: '有多个关联的个人模板，请从要更新的个人模板打开这套测试集。' });
+    if (req.method === 'GET') return res.set('Cache-Control', 'no-store').json(pool.plan);
+    if (req.body?.revision !== pool.plan.revision) {
+      return res.status(409).json({ error: '复核、模板或可用材料已变化，请返回重新选择。' });
+    }
+    const result = pool.stage(new Set(Array.isArray(req.body.ids) ? req.body.ids : []));
+    if (!result) return res.status(400).json({ error: '请选择有效的非测试集材料。' });
+    return res.json({ template: db.saveScheme(result.after, result.previous), added: result.added });
+  });
+  router.post('/:id/sets/:setId/undo', (req, res) => {
+    if (running) return res.status(409).json({ error: '请等待回测结束。' });
+    const { id, setId } = req.params;
+    const template = db.listSchemes().find(t => t.id === id);
+    const staged = template && stageUndo(template, db.holdoutRuns(setId), req.body?.batchId, { exampleId: req.body?.exampleId });
+    if (!staged) return res.status(409).json({ error: '本批示例已修改、删除或撤销。为保留你的编辑，未改动模板。' });
+    return res.json(db.saveComparedScheme(staged.updated, template, setId, staged));
+  });
+  router.get('/:id/sets', (_req, res) => res.json(db.listHoldouts()));
+  router.post('/:id/sets', (req, res) => {
+    const template = find(req.params.id);
+    if (!template) return res.status(404).json({ error: '模板已删除。' });
+    const name = String(req.body?.name ?? '').trim();
+    const ids = new Set(Array.isArray(req.body?.ids) ? req.body.ids : []);
+    const { plan, pairs } = prepareBacktest(db, template, true);
+    if (plan.revision !== req.body?.revision) return res.status(409).json({ error: '复核或模板有变化，请重新选题。' });
+    const cases = pairs.filter(p => ids.has(p.sample.id)).map(freeze);
+    if (!name || !cases.length || cases.length !== ids.size) return res.status(400).json({ error: '请填写名称并选择有效题目。' });
+    const materials = new Set(cases.map(c => c.sample.materialGroup)).size;
+    const poolSize = new Set(plan.samples.map(s => s.materialGroup)).size;
+    const info = { materials, poolSize, id: uid('set'), name, createdAt: new Date().toISOString(), size: cases.length,
+      templateId: template.id, templateName: template.name };
+    db.addHoldout(info, cases);
+    return res.status(201).json(info);
+  });
+  router.delete('/:id/sets/:setId', (req, res) => {
+    if (running) return res.status(409).json({ error: '回测期间无法删除测试集。' });
+    db.deleteHoldout(req.params.setId);
+    res.json({ ok: true });
+  });
+  router.get('/:id', (req, res) => {
+    const template = find(req.params.id);
+    if (!template) return res.status(404).json({ error: '模板已删除。' });
+    const info = db.listHoldouts().find(s => s.id === req.query.set);
+    if (req.query.set && !info) return res.status(404).json({ error: '测试集已删除。' });
+    res.set('Cache-Control', 'no-store').json(info ? fixedPlan(db, template, info).plan :
+      prepareBacktest(db, template, req.query.pool === '1').plan);
+  });
+  router.post('/:id', async (req, res) => {
+    if (running) return res.status(409).json({ error: '已有回测在运行。' });
+    const template = find(req.params.id);
+    if (!template) return res.status(404).json({ error: '模板已删除。' });
+    let prepared;
+    try {
+      const info = db.listHoldouts().find(s => s.id === req.body?.setId);
+      if (req.body?.setId && !info) return res.status(404).json({ error: '测试集已删除。' });
+      prepared = info ? fixedPlan(db, template, info) : prepareBacktest(db, template);
+    } catch {
+      return res.status(400).json({ error: '无法还原回测材料，请检查模板及历史记录。' });
+    }
+    const { plan, pairs } = prepared;
+    if (req.body?.revision !== plan.revision) return res.status(409).json({ error: '材料、模板或引擎已变化，请重新打开回测。' });
+    const ids = new Set(Array.isArray(req.body.ids) ? req.body.ids : []);
+    const chosen = pairs.filter(p => ids.has(p.sample.id));
+    if (!chosen.length || chosen.length !== ids.size) return res.status(400).json({ error: '请选择有效的回测题目。' });
+    if (plan.blocked || (plan.holdout && chosen.length !== plan.holdout.size)) {
+      return res.status(400).json({ error: plan.blocked || '独立测试集必须完整运行。' });
+    }
+    const batch = req.body.batch;
+    const removal = req.body.removeNegative;
+    const undo = removal && plan.holdout && !batch ? stageUndo(template, plan.runs ?? [], removal.batchId,
+      { plan, digest: removal.digest }) : undefined;
+    const retest = undo && plan.holdout ? fixedPlan(db, undo.updated, plan.holdout) : undefined;
+    if (removal !== undefined && (!undo || !retest || retest.plan.blocked)) {
+      return res.status(409).json({ error: '没有可撤销的负面示例，或模板、模型已变化。请重新打开原批次检查。' });
+    }
+    const pool = batch && plan.holdout ? examplePool(db, template) : undefined;
+    const staged = pool?.stage(new Set<string>(Array.isArray(batch?.ids) ? batch.ids : []));
+    if (batch && (!pool || !staged || pool.plan.revision !== batch.revision)) {
+      return res.status(409).json({ error: '可用示例已变化，请返回重新选择。' });
+    }
+    const comparison = staged && plan.holdout ? {
+      staged, before: fixedPlan(db, staged.before, plan.holdout), after: fixedPlan(db, staged.after, plan.holdout),
+    } : undefined;
+    if (comparison && (comparison.before.plan.blocked || comparison.after.plan.blocked)) {
+      return res.status(409).json({ error: '目标个人模板与测试集不匹配，未加入示例。' });
+    }
+    const settings = db.getSettings();
+    if (plan.mode === 'gemini' && (!settings.geminiApiKey.trim() || req.body.confirmCloud !== true)) {
+      return res.status(400).json({ error: '请配置密钥并确认云端发送范围。' });
+    }
+    running = true;
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+    res.set({ 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store, no-transform' });
+    res.flushHeaders();
+    const emit = (event: TestEvent) => res.write(JSON.stringify(event) + '\n');
+    try {
+      // Both passes share the adapter and rate limiter. Nothing is persisted until both reports validate.
+      const inputs = comparison ? [...comparison.before.pairs, ...comparison.after.pairs] : retest?.pairs ?? chosen;
+      const adapter = createAdapter(settings);
+      const limiter = quotaLimiter(db, plan);
+      const results = await runPairs(db, plan, inputs, adapter, controller.signal, emit, limiter);
+      controller.signal.throwIfAborted();
+      if (undo && retest && plan.holdout) {
+        const current = find(template.id);
+        if (!current || fixedPlan(db, current, plan.holdout).plan.revision !== plan.revision) {
+          throw new Error('回测期间模板或模型已变化，未撤销示例。');
+        }
+        const run = report(retest.plan, undo.updated, results);
+        run.rollback = { batchId: undo.undo.batch!.id, removed: undo.removed, previouslyRemoved: undo.previouslyRemoved };
+        const saved = db.saveComparedScheme(undo.updated, template, plan.holdout.id, { ...undo, rollback: run });
+        emit({ saved, report: run, revision: holdoutRevision(plan.holdout.id, saved, plan, (plan.runs?.length ?? 0) + 1) });
+      } else if (comparison && plan.holdout) {
+        const { staged, before, after } = comparison;
+        const baseline = report(before.plan, staged.before, results.slice(0, chosen.length));
+        const run = report(after.plan, staged.after, results.slice(chosen.length));
+        baseline.baselineFor = staged.id;
+        run.batch = { id: staged.id, templateId: staged.after.id, added: staged.added,
+          digest: batchDigest(staged.after, staged.id) };
+        if (run.correct < baseline.correct && (batch.analyze === true || (plan.mode === 'mock' && batch.analyze !== false))) {
+          run.batch.effects = await analyzeExamples(staged.after, after.pairs, baseline, run,
+            inputs => runPairs(db, plan, inputs, adapter, controller.signal, () => {}, limiter),
+            analyzing => emit({ analyzing }));
+          controller.signal.throwIfAborted();
+        }
+        const current = find(template.id);
+        if (!current || examplePool(db, current)?.plan.revision !== batch.revision ||
+            fixedPlan(db, current, plan.holdout).plan.revision !== plan.revision) {
+          throw new Error('回测期间模板、引擎或候选材料已变化，未保存本次结果。');
+        }
+        const saved = db.saveComparedScheme(staged.after, staged.previous, plan.holdout.id, { before: baseline, after: run });
+        emit({ saved, report: run, revision: holdoutRevision(plan.holdout.id, saved, plan, (plan.runs?.length ?? 0) + 2) });
+      } else if (plan.holdout) {
+        const run = report(plan, template, results);
+        db.recordHoldout(plan.holdout.id, run);
+        emit({ report: run, revision: holdoutRevision(plan.holdout.id, template, plan, (plan.runs?.length ?? 0) + 1) });
+      } else {
+        const summary = summarize(plan, results);
+        if (summary.paired && find(template.id)?.updatedAt === template.updatedAt) db.saveBacktest(template.id, summary);
+        emit({ summary });
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) emit({ error: err instanceof Error ? err.message : '回测失败。' });
+    } finally {
+      running = false;
+      res.end();
+    }
+  });
+  return router;
+}

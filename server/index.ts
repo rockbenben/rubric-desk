@@ -1,3 +1,6 @@
+import { conflicts, reservedMessage } from './engine/holdout.js';
+import { backtestRouter } from './backtest.js';
+import { templateStats } from './templateStats.js';
 import { desktopSession } from './desktop.js';
 import { quickRouter } from './quick.js';
 import fs from 'node:fs';
@@ -33,9 +36,15 @@ export async function createApp(dbPath?: string) {
 
   const app = express();
   app.post('/api/desktop/shortcuts', desktopSession);
+  app.use('/api/backtests', (req, res, next) => {
+    const site = req.get('sec-fetch-site');
+    if (site && site !== 'same-origin') return res.sendStatus(403);
+    next();
+  });
   app.use(cors());
   app.use(express.json({ limit: '25mb' }));
 
+  app.use('/api/backtests', backtestRouter(db));
   app.use('/api/quick', quickRouter(db));
 
   // Ensure at least one starter workspace exists
@@ -306,6 +315,18 @@ export async function createApp(dbPath?: string) {
     return res.json({ recommendations: recommendActions(items, ws.detectedStructure) });
   });
 
+  // Reject holdout material even if another tab added it after the editor opened.
+  app.use(['/api/rules', '/api/workspaces/:id/rules', '/api/workspaces/:id/apply-scheme', '/api/schemes'], (req, res, next) => {
+    if (req.method !== 'POST' && req.method !== 'PUT') return next();
+    const guards = db.holdoutGuards();
+    if (!guards.size) return next();
+    const rules: DecisionRule[] = Array.isArray(req.body?.rules) ? req.body.rules : [req.body];
+    if (guards.has(req.body?.sourceItemId) || rules.some(r => Array.isArray(r?.examples) && conflicts(guards, r.examples))) {
+      return res.status(409).json({ error: reservedMessage });
+    }
+    next();
+  });
+
   // --- Rules ---
   app.post('/api/workspaces/:id/rules', (req, res) => {
     const ws = db.getWorkspace(req.params.id);
@@ -391,9 +412,10 @@ export async function createApp(dbPath?: string) {
     const text = String(req.body?.text || '').trim().slice(0, 400);
     const note = String(req.body?.note || '').trim();
     if (!text) return res.status(400).json({ error: '示范文本不能为空' });
+    if (conflicts(db.holdoutGuards(), [{ id: '', polarity, text }])) return res.status(409).json({ error: reservedMessage });
     const nextExamples = [
       ...targetRule.examples,
-      { id: `ex_${Date.now().toString(36)}`, polarity, text, ...(note ? { note } : {}) },
+      { id: `ex_${Date.now().toString(36)}`, polarity, text, sourceItemId: req.body?.sourceItemId, ...(note ? { note } : {}) },
     ];
     const updated = db.updateRule(targetRule.id, { examples: nextExamples });
     return res.json(updated);
@@ -418,6 +440,7 @@ export async function createApp(dbPath?: string) {
           ruleId: r.ruleId,
           overrideVerdict: r.verdictLabel,
           status: 'approved',
+          automatic: true,
           note: `高置信度批量确认 (≥${Math.round(minConfidence * 100)}%)`,
         });
         approvedCount += 1;
@@ -441,7 +464,9 @@ export async function createApp(dbPath?: string) {
         db.deleteRule(existing.id);
       }
     }
-    const createdRules = (scheme.rules || []).map((r) => db.createRule(ws.id, r));
+    const templateId = req.body.id;
+    const createdRules = (scheme.rules || []).map(r => db.createRule(ws.id, r,
+      typeof templateId === 'string' ? { id: templateId, key: r.key } : undefined));
     if (Array.isArray(scheme.selectedFields) && scheme.selectedFields.length > 0) {
       db.updateWorkspace(ws.id, {
         cloudConfig: { ...ws.cloudConfig, selectedFields: scheme.selectedFields },
@@ -579,6 +604,8 @@ export async function createApp(dbPath?: string) {
   });
 
   // --- Reusable Schemes ---
+  app.get('/api/template-stats', (_req, res) => res.json(templateStats(db)));
+
   app.get('/api/schemes', (_req, res) => {
     res.json({ schemes: db.listSchemes() });
   });
@@ -586,6 +613,9 @@ export async function createApp(dbPath?: string) {
   app.post('/api/schemes', (req, res) => {
     const previous = req.body?.editId ? db.listSchemes().find(s => s.id === req.body.editId) : undefined;
     if (req.body?.editId && !previous) return res.status(404).json({ error: '模板已删除' });
+    if (previous && req.body.updatedAt && previous.updatedAt !== req.body.updatedAt) {
+      return res.status(409).json({ error: '模板已更新，请刷新后重试。' });
+    }
     const scheme = db.saveScheme({
       name: String(req.body?.name || '未命名方案'),
       description: String(req.body?.description || ''),

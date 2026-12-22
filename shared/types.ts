@@ -104,6 +104,10 @@ export interface ParsePreviewResult {
 export interface RuleExample {
   id: string;
   polarity: 'positive' | 'negative';
+  expected?: string;
+  sourceId?: string;
+  sourceItemId?: string;
+  sourceTemplateId?: string;
   text: string;
   note?: string;
 }
@@ -114,6 +118,7 @@ export interface NoulCriteria {
 }
 
 export interface DecisionRule {
+  templateSource?: { id: string; key: string };
   id: string;
   workspaceId: string;
   key: string; // strict ASCII ^[A-Za-z0-9_-]{1,64}$
@@ -154,6 +159,7 @@ export interface DecisionResult {
 }
 
 export interface HumanReview {
+  automatic?: boolean;
   id: string;
   workspaceId: string;
   itemId: string;
