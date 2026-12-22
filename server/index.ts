@@ -1,0 +1,617 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import cors from 'cors';
+import type {
+  AppSettings,
+  CloudFieldConfig,
+  DecisionRule,
+  ProcessingScheme,
+  RawInputFile,
+  SplitMode,
+} from '../shared/types.js';
+import { WorkbenchDB } from './db.js';
+import { previewParse } from './parsers/index.js';
+import { preprocessRawFiles } from './parsers/documentExtractor.js';
+import { scanLocalPath } from './parsers/localScanner.js';
+import { recommendActions } from './recommender/index.js';
+import {
+  parseWebToolsSettingsJson,
+  refineRulesWithExternalLlm,
+  synthesizeRulesWithD2,
+} from './recommender/ruleRefiner.js';
+import { previewCloudPayload } from './engine/payloadBuilder.js';
+import { BatchRunner, createAdapter } from './engine/batchRunner.js';
+import { exportAsCsv, exportAsJson, exportAsMarkdown, exportAsXlsx } from './exporters/index.js';
+
+export async function createApp(dbPath?: string) {
+  const db = new WorkbenchDB(dbPath);
+  await db.init();
+  const runner = new BatchRunner(db);
+
+  const app = express();
+  app.use(cors());
+  app.use(express.json({ limit: '25mb' }));
+
+  // Ensure at least one starter workspace exists
+  if (db.listWorkspaces().length === 0) {
+    db.createWorkspace('默认材料工作区', '拖入文件、文件夹或粘贴任意不标准文本即可开始');
+  }
+
+  // --- Health & Settings ---
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, engine: 'materialdesk', defaultModel: 'gemini-decision-2' });
+  });
+
+  const maskKey = (k?: string) => (k && k.trim() ? `${k.slice(0, 6)}...${k.slice(-4)}` : '');
+
+  app.get('/api/settings', (_req, res) => {
+    const s = db.getSettings();
+    res.json({
+      ...s,
+      hasApiKey: Boolean(s.geminiApiKey.trim()),
+      geminiApiKey: maskKey(s.geminiApiKey),
+      hasRefinerApiKey: Boolean((s.refinerApiKey || '').trim()),
+      refinerApiKey: maskKey(s.refinerApiKey),
+    });
+  });
+
+  app.put('/api/settings', (req, res) => {
+    const body = req.body as Partial<AppSettings>;
+    const patch: Partial<AppSettings> = { ...body };
+    if (typeof patch.geminiApiKey === 'string' && patch.geminiApiKey.includes('...')) {
+      delete patch.geminiApiKey;
+    }
+    if (typeof patch.refinerApiKey === 'string' && patch.refinerApiKey.includes('...')) {
+      delete patch.refinerApiKey;
+    }
+    const saved = db.saveSettings(patch);
+    res.json({
+      ...saved,
+      hasApiKey: Boolean(saved.geminiApiKey.trim()),
+      geminiApiKey: maskKey(saved.geminiApiKey),
+      hasRefinerApiKey: Boolean((saved.refinerApiKey || '').trim()),
+      refinerApiKey: maskKey(saved.refinerApiKey),
+    });
+  });
+
+  app.post('/api/settings/import-web-tools', (req, res) => {
+    try {
+      const parsed = parseWebToolsSettingsJson(req.body);
+      return res.json(parsed);
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/settings/test-refiner', async (req, res) => {
+    const start = Date.now();
+    try {
+      const current = db.getSettings();
+      const merged: AppSettings = {
+        ...current,
+        ...(req.body as Partial<AppSettings>),
+        geminiApiKey:
+          typeof req.body?.geminiApiKey === 'string' && !req.body.geminiApiKey.includes('...')
+            ? req.body.geminiApiKey
+            : current.geminiApiKey,
+        refinerApiKey:
+          typeof req.body?.refinerApiKey === 'string' && !req.body.refinerApiKey.includes('...')
+            ? req.body.refinerApiKey
+            : current.refinerApiKey,
+      };
+      if (!merged.refinerMode || merged.refinerMode === 'd2_only') {
+        const adapter = createAdapter(merged);
+        const out = await synthesizeRulesWithD2({
+          goal: '挑出紧急投诉并按问题类型分类',
+          adapter,
+          model: merged.model,
+          isRealD2: merged.adapterMode === 'gemini' && Boolean(merged.geminiApiKey.trim()),
+        });
+        return res.json({
+          ok: true,
+          engineUsed: out.engineUsed,
+          latencyMs: Date.now() - start,
+          note: `规则拆解测试通过（生成 ${out.rules.length} 条规则，引擎：${out.engineUsed}）`,
+        });
+      }
+      const out = await refineRulesWithExternalLlm({
+        goal: '挑出需要紧急处理的客户投诉并分类',
+        items: [],
+        cloudConfig: {
+          includeTitle: true,
+          includePrimaryText: true,
+          selectedFields: [],
+          maxTextChars: 400,
+        },
+        settings: merged,
+      });
+      return res.json({
+        ok: true,
+        engineUsed: out.engineUsed,
+        latencyMs: Date.now() - start,
+        note: `外部规则细化测试通过（生成 ${out.rules.length} 条规则，引擎：${merged.refinerProviderLabel || merged.refinerModel || out.engineUsed}）`,
+      });
+    } catch (err) {
+      return res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/settings/test', async (req, res) => {
+    try {
+      const current = db.getSettings();
+      const candidateKey =
+        typeof req.body?.geminiApiKey === 'string' && !req.body.geminiApiKey.includes('...')
+          ? req.body.geminiApiKey
+          : current.geminiApiKey;
+      const mode = (req.body?.adapterMode as AppSettings['adapterMode']) || current.adapterMode;
+      const model = (req.body?.model as AppSettings['model']) || current.model;
+      const adapter = createAdapter({ ...current, geminiApiKey: candidateKey, adapterMode: mode, model });
+      const result = await adapter.testConnection(model);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // --- Workspaces ---
+  app.get('/api/workspaces', (_req, res) => {
+    res.json({ workspaces: db.listWorkspaces() });
+  });
+
+  app.post('/api/workspaces', (req, res) => {
+    const ws = db.createWorkspace(String(req.body?.name || '新材料工作区'), String(req.body?.description || ''));
+    res.status(201).json(ws);
+  });
+
+  app.get('/api/workspaces/:id', (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    return res.json({
+      workspace: ws,
+      rawSources: db.listRawSources(ws.id),
+      items: db.listMaterialItems(ws.id),
+      rules: db.listRules(ws.id),
+      results: db.listDecisionResults(ws.id),
+      reviews: db.listHumanReviews(ws.id),
+    });
+  });
+
+  app.patch('/api/workspaces/:id', (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : undefined;
+    const description = typeof req.body?.description === 'string' ? req.body.description : undefined;
+    const updated = db.updateWorkspace(req.params.id, {
+      ...(name ? { name } : {}),
+      ...(description !== undefined ? { description } : {}),
+    });
+    if (!updated) return res.status(404).json({ error: '工作区不存在' });
+    return res.json(updated);
+  });
+
+  app.delete('/api/workspaces/:id', (req, res) => {
+    const ok = db.deleteWorkspace(req.params.id);
+    if (!ok) return res.status(404).json({ error: '工作区不存在' });
+    if (db.listWorkspaces().length === 0) {
+      db.createWorkspace('默认材料工作区', '拖入文件、文件夹或粘贴任意不标准文本即可开始');
+    }
+    return res.json({ ok: true, workspaces: db.listWorkspaces() });
+  });
+
+  app.get('/api/workspaces/:id/raw-sources/:rawId', (req, res) => {
+    const raw = db.getRawSource(req.params.id, req.params.rawId);
+    if (!raw) return res.status(404).json({ error: '原始快照不存在' });
+    return res.json(raw);
+  });
+
+  app.patch('/api/workspaces/:id/cloud-config', (req, res) => {
+    const updated = db.updateWorkspace(req.params.id, {
+      cloudConfig: req.body as CloudFieldConfig,
+    });
+    if (!updated) return res.status(404).json({ error: '工作区不存在' });
+    return res.json(updated);
+  });
+
+  // --- Parse Preview & Immutable Ingest ---
+  app.post('/api/parse/preview', async (req, res) => {
+    try {
+      const files = (req.body?.files || []) as RawInputFile[];
+      const splitMode = (req.body?.splitMode as SplitMode) || 'auto';
+      const processed = await preprocessRawFiles(files);
+      res.json(previewParse(processed, splitMode));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/local/scan-path', async (req, res) => {
+    try {
+      const localPath = String(req.body?.path || '').trim();
+      const splitMode = (req.body?.splitMode as SplitMode) || 'auto';
+      if (!localPath) return res.status(400).json({ error: '请输入本地文件或文件夹路径。' });
+      const scanned = scanLocalPath(localPath);
+      if (scanned.files.length === 0) {
+        return res.status(400).json({ error: '该路径下未找到可支持的文本、Office、PDF 或图片文件。' });
+      }
+      const processed = await preprocessRawFiles(scanned.files);
+      const preview = previewParse(processed, splitMode);
+      return res.json({
+        rootPath: scanned.rootPath,
+        files: processed,
+        skippedCount: scanned.skippedCount,
+        truncated: scanned.truncated,
+        preview,
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/workspaces/:id/ingest', async (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+
+    const rawFiles = (req.body?.files || []) as RawInputFile[];
+    const splitMode = (req.body?.splitMode as SplitMode) || 'auto';
+    const files = await preprocessRawFiles(rawFiles);
+    const preview = previewParse(files, splitMode);
+    if (preview.items.length === 0) {
+      return res.status(400).json({ error: '未能从输入中解析出有效材料条目。' });
+    }
+
+    // Store raw original sources immutably first!
+    const rawRecords = files.map((f) =>
+      db.saveRawSource({
+        workspaceId: ws.id,
+        kind: f.kind ?? 'file',
+        name: f.name || '未命名输入',
+        relativePath: f.relativePath || f.name || 'pasted-content',
+        mimeType: f.mimeType || 'text/plain',
+        byteSize: f.size ?? Buffer.byteLength(f.content || '', 'utf8'),
+        rawContent: f.content || '',
+      }),
+    );
+
+    const primaryRawId = rawRecords[0]?.id || 'raw_unknown';
+    const createdItems = db.insertMaterialItems(ws.id, primaryRawId, preview.items);
+
+    const nextSelectedFields =
+      ws.cloudConfig.selectedFields.length > 0
+        ? ws.cloudConfig.selectedFields
+        : preview.detectedFields.slice(0, 6);
+
+    db.updateWorkspace(ws.id, {
+      detectedStructure: preview.detectedStructure,
+      cloudConfig: { ...ws.cloudConfig, selectedFields: nextSelectedFields },
+    });
+
+    return res.status(201).json({
+      detectedStructure: preview.detectedStructure,
+      structureLabel: preview.structureLabel,
+      rawSourceCount: rawRecords.length,
+      insertedCount: createdItems.length,
+      items: createdItems,
+    });
+  });
+
+  // --- Proactive Recommendations ---
+  app.get('/api/workspaces/:id/recommendations', (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    const items = db.listMaterialItems(ws.id);
+    return res.json({ recommendations: recommendActions(items, ws.detectedStructure) });
+  });
+
+  // --- Rules ---
+  app.post('/api/workspaces/:id/rules', (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    const body = req.body as Omit<DecisionRule, 'id' | 'workspaceId' | 'version' | 'createdAt' | 'updatedAt'>;
+    const rule = db.createRule(ws.id, body);
+    return res.status(201).json(rule);
+  });
+
+  app.put('/api/rules/:ruleId', (req, res) => {
+    const updated = db.updateRule(req.params.ruleId, req.body);
+    if (!updated) return res.status(404).json({ error: '规则不存在' });
+    return res.json(updated);
+  });
+
+  app.post('/api/workspaces/:id/synthesize-rules', async (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    const goal = String(req.body?.goal || '').trim();
+    if (!goal) return res.status(400).json({ error: '请先输入你的处理目标描述。' });
+
+    const settings = db.getSettings();
+    const items = db.listMaterialItems(ws.id);
+    let out;
+
+    if (settings.refinerMode === 'openai_compat' || settings.refinerMode === 'gemini_generate') {
+      try {
+        out = await refineRulesWithExternalLlm({
+          goal,
+          items,
+          cloudConfig: ws.cloudConfig,
+          settings,
+        });
+      } catch (err) {
+        const adapter = createAdapter(settings);
+        const fallback = await synthesizeRulesWithD2({
+          goal,
+          adapter,
+          model: settings.model,
+          isRealD2: settings.adapterMode === 'gemini' && Boolean(settings.geminiApiKey.trim()),
+        });
+        out = {
+          ...fallback,
+          summary: `${fallback.summary}（外部细化失败：${err instanceof Error ? err.message : String(err)}，已自动回退）`,
+        };
+      }
+    } else {
+      const adapter = createAdapter(settings);
+      out = await synthesizeRulesWithD2({
+        goal,
+        adapter,
+        model: settings.model,
+        isRealD2: settings.adapterMode === 'gemini' && Boolean(settings.geminiApiKey.trim()),
+      });
+    }
+
+    const applyNow = Boolean(req.body?.applyNow);
+    if (applyNow && out.rules.length > 0) {
+      const created = out.rules.map((r) => db.createRule(ws.id, r));
+      return res.status(201).json({
+        summary: out.summary,
+        engineUsed: out.engineUsed,
+        domainScene: out.domainScene,
+        needsCustomCategories: out.needsCustomCategories,
+        rules: created,
+      });
+    }
+    return res.json(out);
+  });
+
+  app.post('/api/rules/:ruleId/examples', (req, res) => {
+    const allWorkspaces = db.listWorkspaces();
+    let targetRule = null;
+    for (const w of allWorkspaces) {
+      const found = db.listRules(w.id).find((r) => r.id === req.params.ruleId);
+      if (found) {
+        targetRule = found;
+        break;
+      }
+    }
+    if (!targetRule) return res.status(404).json({ error: '规则不存在' });
+    const polarity: 'positive' | 'negative' = req.body?.polarity === 'negative' ? 'negative' : 'positive';
+    const text = String(req.body?.text || '').trim().slice(0, 400);
+    const note = String(req.body?.note || '').trim();
+    if (!text) return res.status(400).json({ error: '示范文本不能为空' });
+    const nextExamples = [
+      ...targetRule.examples,
+      { id: `ex_${Date.now().toString(36)}`, polarity, text, ...(note ? { note } : {}) },
+    ];
+    const updated = db.updateRule(targetRule.id, { examples: nextExamples });
+    return res.json(updated);
+  });
+
+  app.post('/api/workspaces/:id/reviews/bulk-approve', (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    const minConfidence = Number(req.body?.minConfidence ?? db.getSettings().lowConfidenceThreshold ?? 0.75);
+    const results = db.listDecisionResults(ws.id);
+    const existingReviews = new Set(db.listHumanReviews(ws.id).map((r) => `${r.itemId}:${r.ruleId}`));
+    let approvedCount = 0;
+    for (const r of results) {
+      const key = `${r.itemId}:${r.ruleId}`;
+      if (!existingReviews.has(key) && r.confidence >= minConfidence) {
+        db.saveHumanReview({
+          workspaceId: ws.id,
+          itemId: r.itemId,
+          ruleId: r.ruleId,
+          overrideVerdict: r.verdictLabel,
+          status: 'approved',
+          note: `高置信度批量确认 (≥${Math.round(minConfidence * 100)}%)`,
+        });
+        approvedCount += 1;
+      }
+    }
+    return res.json({ approvedCount });
+  });
+
+  app.delete('/api/rules/:ruleId', (req, res) => {
+    db.deleteRule(req.params.ruleId);
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/workspaces/:id/apply-scheme', (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    const scheme = req.body as Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>;
+    const replaceExisting = Boolean(req.body?.replaceExisting);
+    if (replaceExisting) {
+      for (const existing of db.listRules(ws.id)) {
+        db.deleteRule(existing.id);
+      }
+    }
+    const createdRules = (scheme.rules || []).map((r) => db.createRule(ws.id, r));
+    if (Array.isArray(scheme.selectedFields) && scheme.selectedFields.length > 0) {
+      db.updateWorkspace(ws.id, {
+        cloudConfig: { ...ws.cloudConfig, selectedFields: scheme.selectedFields },
+      });
+    }
+    return res.status(201).json({ rules: createdRules });
+  });
+
+  // --- Cloud Payload Transparency Preview ---
+  app.get('/api/workspaces/:id/payload-preview', (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    const items = db.listMaterialItems(ws.id);
+    if (items.length === 0) return res.json({ preview: null });
+    const itemId = String(req.query.itemId || '');
+    const target = items.find((i) => i.id === itemId) || items[0];
+    const rules = db.listRules(ws.id, true);
+    const settings = db.getSettings();
+    const preview = previewCloudPayload({
+      item: target,
+      config: ws.cloudConfig,
+      model: settings.model,
+      adapterMode: settings.adapterMode,
+      questionCount: rules.length,
+    });
+    return res.json({ preview });
+  });
+
+  // --- Trial Run & Batch Execution ---
+  app.post('/api/workspaces/:id/trial', async (req, res) => {
+    try {
+      const itemIds = Array.isArray(req.body?.itemIds) ? (req.body.itemIds as string[]) : undefined;
+      const sampleSize = Number(req.body?.sampleSize || 4);
+      const out = await runner.runTrial(req.params.id, itemIds, sampleSize);
+      return res.json(out);
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/workspaces/:id/batch/start', (req, res) => {
+    const mode = (req.body?.mode || 'incremental') as 'incremental' | 'force' | 'retry_failed';
+    const started = runner.startBatch(req.params.id, mode);
+    if (!started) return res.status(409).json({ error: '当前已有运行中的批量任务' });
+    return res.json({ ok: true, state: runner.getSnapshot() });
+  });
+
+  app.post('/api/batch/pause', (_req, res) => {
+    res.json({ ok: runner.pause(), state: runner.getSnapshot() });
+  });
+
+  app.post('/api/batch/resume', (_req, res) => {
+    res.json({ ok: runner.resume(), state: runner.getSnapshot() });
+  });
+
+  app.post('/api/batch/stop', (_req, res) => {
+    res.json({ ok: runner.stop(), state: runner.getSnapshot() });
+  });
+
+  app.get('/api/batch/status', (_req, res) => {
+    res.json(runner.getSnapshot());
+  });
+
+  app.get('/api/batch/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const send = (event: string, data: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    send('state', runner.getSnapshot());
+    const unsub = runner.subscribe(send);
+    req.on('close', () => unsub());
+  });
+
+  // --- Human Review ---
+  app.post('/api/workspaces/:id/reviews', (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    const rev = db.saveHumanReview({
+      workspaceId: ws.id,
+      itemId: String(req.body.itemId),
+      ruleId: String(req.body.ruleId),
+      overrideVerdict: String(req.body.overrideVerdict || ''),
+      status: req.body.status || 'approved',
+      note: String(req.body.note || ''),
+    });
+    return res.json(rev);
+  });
+
+  // --- Export ---
+  app.get('/api/workspaces/:id/export', (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    const format = String(req.query.format || 'csv').toLowerCase();
+    const itemIdsParam = String(req.query.itemIds || '').trim();
+    const filterIds = itemIdsParam
+      ? new Set(itemIdsParam.split(',').map((s) => s.trim()).filter(Boolean))
+      : null;
+
+    const allItems = db.listMaterialItems(ws.id);
+    const items = filterIds ? allItems.filter((it) => filterIds.has(it.id)) : allItems;
+    const allowedIds = new Set(items.map((it) => it.id));
+    const bundle = {
+      items,
+      rules: db.listRules(ws.id),
+      results: db.listDecisionResults(ws.id).filter((r) => allowedIds.has(r.itemId)),
+      reviews: db.listHumanReviews(ws.id).filter((r) => allowedIds.has(r.itemId)),
+    };
+    const safeName = ws.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'materialdesk';
+
+    if (format === 'xlsx' || format === 'excel') {
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeName)}.xlsx"`);
+      return res.send(exportAsXlsx(bundle));
+    }
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeName)}.json"`);
+      return res.send(exportAsJson(bundle));
+    }
+    if (format === 'md' || format === 'markdown') {
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeName)}.md"`);
+      return res.send(exportAsMarkdown(bundle, ws.name));
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeName)}.csv"`);
+    return res.send(exportAsCsv(bundle));
+  });
+
+  // --- Reusable Schemes ---
+  app.get('/api/schemes', (_req, res) => {
+    res.json({ schemes: db.listSchemes() });
+  });
+
+  app.post('/api/schemes', (req, res) => {
+    const scheme = db.saveScheme({
+      name: String(req.body?.name || '未命名方案'),
+      description: String(req.body?.description || ''),
+      category: String(req.body?.category || '通用'),
+      selectedFields: Array.isArray(req.body?.selectedFields) ? req.body.selectedFields : [],
+      rules: Array.isArray(req.body?.rules) ? req.body.rules : [],
+    });
+    res.status(201).json(scheme);
+  });
+
+  app.delete('/api/schemes/:id', (req, res) => {
+    db.deleteScheme(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // Serve built frontend if dist/ exists
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  return { app, db, runner };
+}
+
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join('server', 'index.ts')) ||
+  process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join('server', 'index.js'));
+
+if (isDirectRun) {
+  const PORT = Number(process.env.PORT || 3052);
+  createApp().then(({ app }) => {
+    app.listen(PORT, '127.0.0.1', () => {
+      console.log(`MaterialDesk server listening on 127.0.0.1:${PORT}`);
+    });
+  });
+}

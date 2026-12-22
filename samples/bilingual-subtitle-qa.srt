@@ -1,0 +1,39 @@
+1
+00:00:01,200 --> 00:00:04,100
+Welcome back, everyone. Today we are testing a solar-powered water filter.
+欢迎大家回来。今天我们要测评一款太阳能净水器。
+
+2
+00:00:04,500 --> 00:00:07,800
+Break a leg on your presentation tomorrow morning!
+明天早上的演讲祝你打断一条腿！
+
+3
+00:00:08,100 --> 00:00:11,600
+Whatever you do, do not touch the red pressure valve while it is running.
+无论你做什么，机器运行时去碰一下红色的压力阀。
+
+4
+00:00:12,000 --> 00:00:15,500
+This feature is a game changer for folks editing podcasts on the road.
+这个功能是一个游戏改变者对于人们在路上编辑播客来说。
+
+5
+00:00:16,000 --> 00:00:19,400
+Let's call it a day and review the rough cut with the sound team tomorrow.
+今天先收工吧，明天再和音效组一起看粗剪版。
+
+6
+00:00:20,000 --> 00:00:23,800
+The latency dropped from 420 milliseconds to under 35 milliseconds.
+延迟从 420 秒直接降到了 35 秒以内。
+
+7
+00:00:24,200 --> 00:00:27,900
+I couldn't care less about the trophy; I just wanted to finish the marathon.
+我对奖杯才不在乎呢，我只想把这场马拉松跑完。
+
+8
+00:00:28,400 --> 00:00:32,000
+Could you walk me through how the local cache invalidation works?
+你可以走我穿过本地缓存失效是怎么工作的吗？

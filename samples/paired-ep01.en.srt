@@ -1,0 +1,11 @@
+1
+00:00:01,000 --> 00:00:03,800
+Good morning, everyone. Let's jump straight into the demo.
+
+2
+00:00:04,200 --> 00:00:07,500
+Never expose your API keys in client-side bundles.
+
+3
+00:00:08,000 --> 00:00:11,200
+Once bitten, twice shy — we always run dry-run checks first.

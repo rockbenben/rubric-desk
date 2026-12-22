@@ -1,0 +1,5 @@
+{"id":"CV-01","name":"林书远","role":"全栈工程师","years":"6年","summary":"主导过 Electron/Tauri 本地桌面应用与 SQLite 离线同步引擎，熟悉 TypeScript、React、Node.js 与自动化测试。"}
+{"id":"CV-02","name":"赵明哲","role":"平面设计师","years":"3年","summary":"擅长电商海报、包装视觉与品牌 VI 设计，无前端或后端代码开发经验。"}
+{"id":"CV-03","name":"苏婉清","role":"前端架构师","years":"8年","summary":"负责大型 React + TypeScript 工作台性能优化与插件体系设计，有开源维护与 CI/CD 工程化经验。"}
+{"id":"CV-04","name":"周子航","role":"应届实习生","years":"0.5年","summary":"熟悉 HTML/CSS 基础页面切图，做过两个课程小项目，尚未独立负责完整前后端交付。"}
+{"id":"CV-05","name":"陈思齐","role":"后端与 AI 工程","years":"5年","summary":"构建过高并发 LLM 批处理调度与限流系统，熟悉 Python、TypeScript、REST API 与数据评估闭环。"}

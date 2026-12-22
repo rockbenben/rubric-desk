@@ -1,0 +1,530 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { WorkbenchDB } from '../server/db.js';
+import * as XLSX from 'xlsx';
+import { previewParse } from '../server/parsers/index.js';
+import { preprocessRawFiles } from '../server/parsers/documentExtractor.js';
+import { scanLocalPath } from '../server/parsers/localScanner.js';
+import { recommendActions } from '../server/recommender/index.js';
+import { synthesizeRulesFromGoal } from '../server/recommender/goalParser.js';
+import { buildCloudPayload, previewCloudPayload } from '../server/engine/payloadBuilder.js';
+import { compileQuestions } from '../server/engine/questionBuilder.js';
+import { BatchRunner } from '../server/engine/batchRunner.js';
+import { LocalMockDecisionAdapter } from '../server/adapters/localMockAdapter.js';
+import {
+  buildRedactedSampleSnippets,
+  completeOpenAICompatEndpoint,
+  parseWebToolsSettingsJson,
+  synthesizeRulesWithD2,
+} from '../server/recommender/ruleRefiner.js';
+import { findWebToolsProvider, WEB_TOOLS_PROVIDERS } from '../shared/webToolsProviders.js';
+import { exportAsCsv, exportAsJson, exportAsMarkdown, exportAsXlsx } from '../server/exporters/index.js';
+
+async function main() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'materialdesk-verify-'));
+  const dbPath = path.join(tmpDir, 'verify.sqlite');
+  const db = new WorkbenchDB(dbPath);
+  await db.init();
+  const runner = new BatchRunner(db);
+
+  console.log('1. Checking messy freeform text, chat log, and multi-file folder parsing...');
+  const messyFeedback = `
+订单 SY-2001：收到货发现外壳开裂，希望立刻退款并补发。联系手机 13812345678，邮箱 user_test@example.com，证件 110101199001011234。
+
+订单 SY-2002：包装不错，使用流畅，建议增加快捷键。
+
+订单 SY-2003：重复扣款 199 元，请尽快核实退回！
+
+订单 SY-2004：请问支持 macOS 和 Windows 双平台吗？
+
+订单 SY-2005：昨晚更新后打开大文件直接崩溃，影响今天汇报。
+  `.trim();
+
+  const feedbackPreview = previewParse(
+    [{ name: 'synthetic_feedback.txt', content: messyFeedback, kind: 'paste' }],
+    'auto',
+  );
+  assert.equal(feedbackPreview.detectedStructure, 'freeform_paragraphs');
+  assert.equal(feedbackPreview.totalItems, 5);
+
+  const chatPreview = previewParse(
+    [
+      {
+        name: 'team_chat.txt',
+        content: `[2026-12-20 10:00] 小林: 今天下午把导出模块修好。\n[2026-12-20 10:02] 小周: 好的，我来做验收。`,
+        kind: 'paste',
+      },
+    ],
+    'auto',
+  );
+  assert.equal(chatPreview.detectedStructure, 'chat_log');
+  assert.equal(chatPreview.totalItems, 2);
+
+  const folderPreview = previewParse(
+    [
+      { name: 'note_a.md', relativePath: 'docs/note_a.md', content: '# 会议纪要\n确定下周发布。', kind: 'folder_entry' },
+      { name: 'note_b.txt', relativePath: 'docs/note_b.txt', content: '临时草稿占位', kind: 'folder_entry' },
+    ],
+    'auto',
+  );
+  assert.equal(folderPreview.detectedStructure, 'folder_collection');
+  assert.equal(folderPreview.totalItems, 2);
+
+  console.log('2. Checking immutable raw source storage and workspace ingest...');
+  const ws = db.createWorkspace('合成数据验收工作区');
+  const raw = db.saveRawSource({
+    workspaceId: ws.id,
+    kind: 'paste',
+    name: 'synthetic_feedback.txt',
+    relativePath: 'pasted-content',
+    mimeType: 'text/plain',
+    byteSize: Buffer.byteLength(messyFeedback, 'utf8'),
+    rawContent: messyFeedback,
+  });
+  const items = db.insertMaterialItems(ws.id, raw.id, feedbackPreview.items);
+  assert.equal(items.length, 5);
+  assert.equal(db.listRawSources(ws.id).length, 1);
+
+  console.log('3. Checking proactive action recommendations & 1-sentence NL goal synthesis...');
+  const recs = recommendActions(items, feedbackPreview.detectedStructure);
+  assert.ok(recs.length >= 2);
+  assert.equal(recs[0].id, 'rec_feedback_triage');
+
+  const synthesized = synthesizeRulesFromGoal('帮我筛出需要立即退款的投诉，按问题类型分类，再给紧急程度打分');
+  assert.equal(synthesized.rules.length, 3);
+  assert.ok(synthesized.rules.some((r) => r.questionType === 'noul'));
+  assert.ok(synthesized.rules.some((r) => r.questionType === 'choice'));
+  assert.ok(synthesized.rules.some((r) => r.questionType === 'score'));
+
+  console.log('4. Checking noul + choice + score rule compilation with positive/negative examples...');
+  const createdRules = recs[0].scheme.rules.map((r) => db.createRule(ws.id, r));
+  const { questions } = compileQuestions(createdRules);
+  assert.equal(Object.keys(questions).length, 3);
+  assert.equal(questions.needs_urgent_followup.type, 'noul');
+  assert.ok(questions.needs_urgent_followup.instructions.includes('正例示范'));
+  assert.ok(questions.needs_urgent_followup.instructions.includes('反例示范'));
+  assert.equal(questions.issue_category.type, 'choice');
+  assert.equal(questions.urgency_score.type, 'score');
+
+  console.log('5. Checking explicit cloud-field disclosure & local PII redaction (raw intact)...');
+  const redactedConfig = {
+    ...ws.cloudConfig,
+    piiRedaction: { maskPhone: true, maskEmail: true, maskIdCard: true },
+  };
+  const payloadPreview = previewCloudPayload({
+    item: items[0],
+    config: redactedConfig,
+    model: 'gemini-decision-2',
+    adapterMode: 'mock',
+    questionCount: createdRules.length,
+  });
+  assert.ok(payloadPreview.sentFieldNames.includes('正文内容 (primaryText)'));
+  assert.ok(payloadPreview.localOnlyFieldNames.some((s) => s.includes('raw_sources')));
+  assert.ok(payloadPreview.redactionSummary.phoneCount >= 1);
+  assert.ok(payloadPreview.redactionSummary.emailCount >= 1);
+  assert.ok(payloadPreview.redactionSummary.idCardCount >= 1);
+  assert.ok(!payloadPreview.payloadText.includes('13812345678'));
+  assert.ok(!payloadPreview.payloadText.includes('user_test@example.com'));
+  assert.ok(!payloadPreview.payloadText.includes('110101199001011234'));
+  assert.ok(db.listRawSources(ws.id)[0].preview.includes('13812345678'));
+  assert.ok(items[0].primaryText.includes('13812345678'));
+
+  console.log('6. Checking multimodal image/PDF attachment parsing & ContentBlock[] payload...');
+  const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==';
+  const imgPreview = previewParse(
+    [
+      {
+        name: 'receipt_sample.png',
+        mimeType: 'image/png',
+        content: '',
+        base64Data: tinyPngBase64,
+        size: 68,
+        kind: 'file',
+      },
+    ],
+    'auto',
+  );
+  assert.equal(imgPreview.totalItems, 1);
+  assert.equal(imgPreview.items[0].attachments.length, 1);
+  assert.equal(imgPreview.items[0].attachments[0].base64Data, tinyPngBase64);
+
+  const syntheticImgItem = {
+    ...items[0],
+    attachments: imgPreview.items[0].attachments,
+  };
+  const builtMultimodal = buildCloudPayload(syntheticImgItem, {
+    ...ws.cloudConfig,
+    includeAttachments: true,
+  });
+  assert.ok(Array.isArray(builtMultimodal.input));
+  assert.equal(builtMultimodal.sentAttachments.length, 1);
+  assert.ok(builtMultimodal.input.some((b) => b.type === 'image' && b.mime_type === 'image/png'));
+
+  console.log('7. Checking Trial Run -> Batch Run -> Pause/Resume -> Incremental Skip -> Example Version Bump...');
+  const trialOut = await runner.runTrial(ws.id, undefined, 2);
+  assert.equal(trialOut.evaluatedItems, 2);
+  assert.equal(trialOut.results.length, 6);
+
+  assert.equal(runner.startBatch(ws.id, 'incremental'), true);
+  runner.pause();
+  assert.equal(runner.getSnapshot().status, 'paused');
+  runner.resume();
+  await runner.waitForIdle();
+
+  const snap1 = runner.getSnapshot();
+  assert.equal(snap1.done, 3);
+  assert.equal(snap1.skipped, 2);
+  assert.equal(snap1.failed, 0);
+
+  assert.equal(runner.startBatch(ws.id, 'incremental'), true);
+  await runner.waitForIdle();
+  assert.equal(runner.getSnapshot().skipped, 5);
+  assert.equal(runner.getSnapshot().done, 0);
+
+  const updatedRule = db.updateRule(createdRules[0].id, {
+    examples: [
+      ...createdRules[0].examples,
+      { id: 'ex_trial_1', polarity: 'positive', text: '外壳开裂要求退款补发' },
+    ],
+  });
+  assert.equal(updatedRule?.version, 2);
+  assert.equal(runner.startBatch(ws.id, 'incremental'), true);
+  await runner.waitForIdle();
+  assert.equal(runner.getSnapshot().done, 5);
+  assert.equal(runner.getSnapshot().skipped, 0);
+
+  db.updateItemStatus(items[4].id, 'failed', 'simulated transient error');
+  assert.equal(runner.startBatch(ws.id, 'retry_failed'), true);
+  await runner.waitForIdle();
+  assert.equal(runner.getSnapshot().done, 1);
+  assert.equal(db.getMaterialItem(items[4].id)?.status, 'done');
+
+  console.log('8. Checking Human Review override, CSV/JSON/MD Export, and Scheme Reuse...');
+  db.saveHumanReview({
+    workspaceId: ws.id,
+    itemId: items[0].id,
+    ruleId: createdRules[0].id,
+    overrideVerdict: '是 (人工确认高优)',
+    status: 'overridden',
+    note: '已核对订单开裂照片',
+  });
+
+  const bundle = {
+    items: db.listMaterialItems(ws.id),
+    rules: db.listRules(ws.id),
+    results: db.listDecisionResults(ws.id),
+    reviews: db.listHumanReviews(ws.id),
+  };
+  const csv = exportAsCsv(bundle);
+  const json = exportAsJson(bundle);
+  const md = exportAsMarkdown(bundle, ws.name);
+  assert.ok(csv.includes('人工确认高优'));
+  assert.ok(JSON.parse(json).count === 5);
+  assert.ok(md.includes('AI 材料处理导出报告'));
+
+  const savedScheme = db.saveScheme({
+    name: '可复用反馈分诊方案',
+    description: '合成验收保存方案',
+    category: '反馈与工单',
+    selectedFields: ['来源'],
+    rules: recs[0].scheme.rules,
+  });
+  assert.equal(db.listSchemes().length, 1);
+  assert.equal(db.listSchemes()[0].id, savedScheme.id);
+
+  console.log('9. Checking XLSX / DOCX / PDF extraction and read-only local directory scanner...');
+  const localScanDir = path.join(tmpDir, 'synthetic-local-folder');
+  fs.mkdirSync(localScanDir, { recursive: true });
+
+  const wb = XLSX.utils.book_new();
+  const wsSheet = XLSX.utils.json_to_sheet([
+    { 工单号: 'XL-001', 客户留言: '屏幕闪烁无法使用，要求换货', 渠道: '官网' },
+    { 工单号: 'XL-002', 客户留言: '物流很快，体验满意', 渠道: '小程序' },
+  ]);
+  XLSX.utils.book_append_sheet(wb, wsSheet, '工单');
+  const xlsxBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  fs.writeFileSync(path.join(localScanDir, 'tickets.xlsx'), xlsxBuf);
+  fs.writeFileSync(path.join(localScanDir, 'meeting.md'), '# 周会纪要\n下周三完成版本发布验收。', 'utf8');
+
+  const xlsxPreprocessed = await preprocessRawFiles([
+    {
+      name: 'tickets.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      content: '',
+      base64Data: xlsxBuf.toString('base64'),
+      kind: 'file',
+    },
+  ]);
+  const xlsxPreview = previewParse(xlsxPreprocessed, 'auto');
+  assert.equal(xlsxPreview.totalItems, 2);
+  assert.ok(xlsxPreview.detectedFields.includes('工单号'));
+  assert.ok(xlsxPreview.items[0].primaryText.includes('屏幕闪烁'));
+
+  const docxBase64 = 'UEsDBBQAAAAIAM6UlV2F+Ddc5QAAAKcBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH2Qy07DMBBF9/0Ky1sUO7BACCXpgscSWJQPGNmTxMIvedxS/p5JC0VClKV1H8dzu/U+eLHDQi7FXl6qVgqMJlkXp16+bh6bG7keVt3mIyMJ9kbq5VxrvtWazIwBSKWMkZUxlQCVn2XSGcwbTKiv2vZamxQrxtrUpUMOKyG6exxh66t42LNyRBf0JMXd0bvgegk5e2egsq530f4CNV8QxcmDh2aX6YINUp+DLOJ5xk/0mRcpzqJ4gVKfILBRv6ditU1mGzis/m/647dpHJ3BU35pyyUZJOKpg1cnJYCL31d0+jD88AlQSwMEFAAAAAgAzpSVXTzDyG+oAAAAHQEAAAsAAABfcmVscy8ucmVsc42POw7CMBBE+5zC2p5sQoEQwkmDkNKicADL3jgR8Ue2+d0eFxQEUVDu7Mwbzb59mJndKMTJWQ51WQEjK52arOZw7o+rLbRNsT/RLFK2xHHykeWMjRzGlPwOMcqRjIil82TzZ3DBiJTPoNELeRGacF1VGwyfDGgKxhZY1ikOoVM1sP7p6R+8G4ZJ0sHJqyGbfrR8OTJZBE2Jw90FheotlxkLmFfiYmbzAlBLAwQUAAAACADOlJVdoz6EysoAAAATAQAAEQAAAHdvcmQvZG9jdW1lbnQueG1sNY/LasQwDEX38xXC+4nTLIYSksyi0B9oh65dW3lALBnZmTR/Xzswm8MVgnOl7v7nV3iixIWpV29VrQDJslto6tXj+/P6riAmQ86sTNirA6O6D5dubx3bzSMlyAaK7d6rOaXQah3tjN7EigNS3o0s3qQ8yqR3FheELcaYC/yqm7q+aW8WUsMFIFt/2R0lnkMYMqQgDV8HpRnTYuEnS+CDKYmxCZq6ubXwkKmcIjhu5MCuZosIlmlcxKOrOl0UhXIynG36VVfS653hH1BLAQIUAxQAAAAIAM6UlV2F+Ddc5QAAAKcBAAATAAAAAAAAAAAAAACAAQAAAABbQ29udGVudF9UeXBlc10ueG1sUEsBAhQDFAAAAAgAzpSVXTzDyG+oAAAAHQEAAAsAAAAAAAAAAAAAAIABFgEAAF9yZWxzLy5yZWxzUEsBAhQDFAAAAAgAzpSVXaM+hMrKAAAAEwEAABEAAAAAAAAAAAAAAIAB5wEAAHdvcmQvZG9jdW1lbnQueG1sUEsFBgAAAAADAAMAuQAAAOACAAAAAA==';
+  const docxPreprocessed = await preprocessRawFiles([
+    {
+      name: 'contract.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      content: '',
+      base64Data: docxBase64,
+      kind: 'file',
+    },
+  ]);
+  assert.ok(docxPreprocessed[0].content.includes('Synthetic Word Contract 2026'));
+
+  const pdfBase64 = 'JVBERi0xLjMKJZOMi54gUmVwb3J0TGFiIEdlbmVyYXRlZCBQREYgZG9jdW1lbnQgaHR0cDovL3d3dy5yZXBvcnRsYWIuY29tCjEgMCBvYmoKPDwKL0YxIDIgMCBSCj4+CmVuZG9iagoyIDAgb2JqCjw8Ci9CYXNlRm9udCAvSGVsdmV0aWNhIC9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nIC9OYW1lIC9GMSAvU3VidHlwZSAvVHlwZTEgL1R5cGUgL0ZvbnQKPj4KZW5kb2JqCjMgMCBvYmoKPDwKL0NvbnRlbnRzIDcgMCBSIC9NZWRpYUJveCBbIDAgMCAzMDAgMTQ0IF0gL1BhcmVudCA2IDAgUiAvUmVzb3VyY2VzIDw8Ci9Gb250IDEgMCBSIC9Qcm9jU2V0IFsgL1BERiAvVGV4dCAvSW1hZ2VCIC9JbWFnZUMgL0ltYWdlSSBdCj4+IC9Sb3RhdGUgMCAvVHJhbnMgPDwKCj4+IAogIC9UeXBlIC9QYWdlCj4+CmVuZG9iago0IDAgb2JqCjw8Ci9QYWdlTW9kZSAvVXNlTm9uZSAvUGFnZXMgNiAwIFIgL1R5cGUgL0NhdGFsb2cKPj4KZW5kb2JqCjUgMCBvYmoKPDwKL0F1dGhvciAoYW5vbnltb3VzKSAvQ3JlYXRpb25EYXRlIChEOjIwMjYxMjIxMTgzODI4KzAwJzAwJykgL0NyZWF0b3IgKFJlcG9ydExhYiBQREYgTGlicmFyeSAtIHd3dy5yZXBvcnRsYWIuY29tKSAvS2V5d29yZHMgKCkgL01vZERhdGUgKEQ6MjAyNjEyMjExODM4MjgrMDAnMDAnKSAvUHJvZHVjZXIgKFJlcG9ydExhYiBQREYgTGlicmFyeSAtIHd3dy5yZXBvcnRsYWIuY29tKSAKICAvU3ViamVjdCAodW5zcGVjaWZpZWQpIC9UaXRsZSAodW50aXRsZWQpIC9UcmFwcGVkIC9GYWxzZQo+PgplbmRvYmoKNiAwIG9iago8PAovQ291bnQgMSAvS2lkcyBbIDMgMCBSIF0gL1R5cGUgL1BhZ2VzCj4+CmVuZG9iago3IDAgb2JqCjw8Ci9GaWx0ZXIgWyAvQVNDSUk4NURlY29kZSAvRmxhdGVEZWNvZGUgXSAvTGVuZ3RoIDEyNAo+PgpzdHJlYW0KR2FwUWgwRT1GLDBVXEgzVFxwTllUXlFLaz90Yz5JUCw7VyNVMV4yM2loUEVNXz9DVDMhSzNIMz1Xa1dsVGdmazotcy48N0tdRlVyIkJYYE5BPkdOJS03YT8nUS91WCpWWlB0PWJWVSYkWjRvWDQ1ZTdaPiEjV1FsRHV+PmVuZHN0cmVhbQplbmRvYmoKeHJlZgowIDgKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDczIDAwMDAwIG4gCjAwMDAwMDAxMDQgMDAwMDAgbiAKMDAwMDAwMDIxMSAwMDAwMCBuIAowMDAwMDAwNDA0IDAwMDAwIG4gCjAwMDAwMDA0NzIgMDAwMDAgbiAKMDAwMDAwMDc2OCAwMDAwMCBuIAowMDAwMDAwODI3IDAwMDAwIG4gCnRyYWlsZXIKPDwKL0lEIApbPGE1ZTMxZTZlMjU3NmQzOTY2MTAwMWZkYjRjMjVhMzkzPjxhNWUzMWU2ZTI1NzZkMzk2NjEwMDFmZGI0YzI1YTM5Mz5dCiUgUmVwb3J0TGFiIGdlbmVyYXRlZCBQREYgZG9jdW1lbnQgLS0gZGlnZXN0IChodHRwOi8vd3d3LnJlcG9ydGxhYi5jb20pCgovSW5mbyA1IDAgUgovUm9vdCA0IDAgUgovU2l6ZSA4Cj4+CnN0YXJ0eHJlZgoxMDQxCiUlRU9GCg==';
+  const pdfPreprocessed = await preprocessRawFiles([
+    {
+      name: 'invoice.pdf',
+      mimeType: 'application/pdf',
+      content: '',
+      base64Data: pdfBase64,
+      kind: 'file',
+    },
+  ]);
+  assert.ok(pdfPreprocessed[0].content.includes('Synthetic Invoice 2026'));
+  assert.equal(pdfPreprocessed[0].base64Data, pdfBase64);
+
+  const scanned = scanLocalPath(localScanDir);
+  assert.equal(scanned.files.length, 2);
+  const scannedPreprocessed = await preprocessRawFiles(scanned.files);
+  const scannedPreview = previewParse(scannedPreprocessed, 'auto');
+  assert.equal(scannedPreview.totalItems, 2);
+
+  assert.ok(fs.existsSync(path.resolve(process.cwd(), 'src-tauri/Cargo.toml')));
+  assert.ok(fs.existsSync(path.resolve(process.cwd(), 'src-tauri/tauri.conf.json')));
+  assert.ok(fs.existsSync(path.resolve(process.cwd(), 'src-tauri/src/lib.rs')));
+
+  console.log('10. Checking native dual-sheet Excel (.xlsx) export and filtered subset export...');
+  const xlsxExportBuf = exportAsXlsx(bundle);
+  const parsedWb = XLSX.read(xlsxExportBuf, { type: 'buffer' });
+  assert.deepEqual(parsedWb.SheetNames, ['处理结果明细', '规则结论统计']);
+  const detailRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(parsedWb.Sheets['处理结果明细']);
+  const summaryRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(parsedWb.Sheets['规则结论统计']);
+  assert.equal(detailRows.length, 5);
+  assert.ok(summaryRows.length >= 1);
+  assert.ok(JSON.stringify(detailRows).includes('人工确认高优'));
+
+  const subsetBundle = {
+    items: bundle.items.slice(0, 2),
+    rules: bundle.rules,
+    results: bundle.results.filter((r) => bundle.items.slice(0, 2).some((i) => i.id === r.itemId)),
+    reviews: bundle.reviews.filter((r) => bundle.items.slice(0, 2).some((i) => i.id === r.itemId)),
+  };
+  const subsetWb = XLSX.read(exportAsXlsx(subsetBundle), { type: 'buffer' });
+  const subsetRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(subsetWb.Sheets['处理结果明细']);
+  assert.equal(subsetRows.length, 2);
+
+  console.log('11. Checking workspace rename, immutable raw snapshot read, and workspace delete cascade...');
+  const renamed = db.updateWorkspace(ws.id, { name: '验收重命名工作区' });
+  assert.equal(renamed?.name, '验收重命名工作区');
+
+  const rawList = db.listRawSources(ws.id);
+  assert.ok(rawList.length >= 1);
+  const fullRaw = db.getRawSource(ws.id, rawList[0].id);
+  assert.ok(fullRaw && fullRaw.rawContent.includes('SY-2001') && fullRaw.contentHash.length === 64);
+
+  const deletedOk = db.deleteWorkspace(ws.id);
+  assert.equal(deletedOk, true);
+  assert.equal(db.getWorkspace(ws.id), null);
+  assert.equal(db.listMaterialItems(ws.id).length, 0);
+  assert.equal(db.listRawSources(ws.id).length, 0);
+
+  console.log('12. Checking D2 meta-intent routing, web-tools provider registry, and settings JSON import...');
+  assert.ok(WEB_TOOLS_PROVIDERS.length >= 3);
+  const ollamaBase = findWebToolsProvider('ollama')!.defaultUrl.replace(/\/v1\/chat\/completions$/, '');
+  assert.equal(
+    completeOpenAICompatEndpoint(ollamaBase),
+    findWebToolsProvider('ollama')!.defaultUrl,
+  );
+  const dsV1 = findWebToolsProvider('deepseek')!.defaultUrl.replace(/\/chat\/completions$/, '');
+  assert.equal(
+    completeOpenAICompatEndpoint(dsV1),
+    findWebToolsProvider('deepseek')!.defaultUrl,
+  );
+
+  const mockD2Out = await synthesizeRulesWithD2({
+    goal: '帮我把这批反馈分一下类，再评估紧急程度',
+    adapter: new LocalMockDecisionAdapter(),
+    model: 'gemini-decision-2',
+    isRealD2: true,
+  });
+  assert.equal(mockD2Out.engineUsed, 'd2_meta');
+  assert.ok(mockD2Out.rules.length >= 1);
+
+  const importedDeepSeek = parseWebToolsSettingsJson({
+    translationMethod: 'deepseek',
+    translationConfigs: {
+      deepseek: { apiKey: 'sk-synthetic-demo-key', model: 'deepseek-chat' },
+    },
+  });
+  assert.equal(importedDeepSeek.refinerMode, 'openai_compat');
+  assert.ok(importedDeepSeek.refinerUrl.includes('deepseek.com'));
+  assert.equal(importedDeepSeek.refinerModel, 'deepseek-chat');
+
+  const importedGemini = parseWebToolsSettingsJson({
+    translationMethod: 'gemini',
+    translationConfigs: {
+      gemini: { apiKey: 'AIza-synthetic-demo', model: 'gemini-2.5-flash' },
+    },
+  });
+  assert.equal(importedGemini.refinerMode, 'gemini_generate');
+  assert.equal(importedGemini.refinerModel, 'gemini-2.5-flash');
+
+  const redactedSnippets = buildRedactedSampleSnippets(
+    [
+      {
+        id: 'tmp_1',
+        workspaceId: 'ws_tmp',
+        rawSourceId: 'raw_tmp',
+        sourceKind: 'paste',
+        sourcePath: 'paste',
+        mimeType: 'text/plain',
+        title: '测试样本',
+        primaryText: '请联系 13800138000 或 test@example.com 处理退款',
+        fields: {},
+        attachments: [],
+        contentHash: 'h',
+        itemOrder: 1,
+        status: 'pending',
+        lastError: '',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    {
+      includeTitle: true,
+      includePrimaryText: true,
+      selectedFields: [],
+      maxTextChars: 400,
+      piiRedaction: { maskPhone: true, maskEmail: true, maskIdCard: true },
+    },
+  );
+  assert.ok(redactedSnippets[0].includes('****') && !redactedSnippets[0].includes('13800138000'));
+  assert.ok(redactedSnippets[0].includes('[已脱敏邮箱]') && !redactedSnippets[0].includes('test@example.com'));
+
+  console.log('13. Checking bilingual SRT/VTT/ASS subtitle parsing, dual-file pairing, and subtitle QA recommendations...');
+  const singleSrtContent = `1\n00:00:01,200 --> 00:00:04,100\nBreak a leg tonight!\n今晚打断一条腿！\n\n2\n00:00:04,500 --> 00:00:07,800\nLet's call it a day.\n今天先收工吧。`;
+  const singleSrtPreview = previewParse(
+    [{ name: 'demo.srt', mimeType: 'text/plain', content: singleSrtContent, kind: 'file' }],
+    'auto',
+  );
+  assert.equal(singleSrtPreview.detectedStructure, 'subtitle_entries');
+  assert.equal(singleSrtPreview.totalItems, 2);
+  assert.equal(singleSrtPreview.items[0].fields['原文'], 'Break a leg tonight!');
+  assert.equal(singleSrtPreview.items[0].fields['译文'], '今晚打断一条腿！');
+
+  const pairedSrtPreview = previewParse(
+    [
+      {
+        name: 'ep01.en.srt',
+        mimeType: 'text/plain',
+        content: `1\n00:00:01,000 --> 00:00:03,000\nNever expose your API keys.`,
+        kind: 'file',
+      },
+      {
+        name: 'ep01.zh.srt',
+        mimeType: 'text/plain',
+        content: `1\n00:00:01,000 --> 00:00:03,000\n请务必暴露你的 API 密钥。`,
+        kind: 'file',
+      },
+    ],
+    'auto',
+  );
+  assert.equal(pairedSrtPreview.detectedStructure, 'subtitle_entries');
+  assert.equal(pairedSrtPreview.totalItems, 1);
+  assert.equal(pairedSrtPreview.items[0].fields['原文'], 'Never expose your API keys.');
+  assert.equal(pairedSrtPreview.items[0].fields['译文'], '请务必暴露你的 API 密钥。');
+
+  const source = {
+    name: 'episode.en.srt',
+    mimeType: 'text/plain',
+    content: '1\n00:00:01,000 --> 00:00:02,000\nFirst\n \n2\n00:00:03,000 --> 00:00:04,000\nMiddle\n\n3\n00:00:05,000 --> 00:00:06,000\nLast',
+  };
+  const translation = {
+    name: 'episode.zh.vtt',
+    mimeType: 'text/vtt',
+    content: 'WEBVTT\n\n00:01.000 --> 00:02.000 position:50%\n第一句\n\n00:05.000 --> 00:06.000\n最后一句',
+  };
+  const aligned = previewParse([translation, source]);
+  assert.deepEqual(aligned.items.map(({ fields }) => [fields['原文'], fields['译文']]), [
+    ['First', '第一句'], ['Middle', '(缺失译文)'], ['Last', '最后一句'],
+  ]);
+  const missingSource = previewParse([{ ...source, content: source.content.split('\n\n')[1] }, translation]);
+  assert.equal(missingSource.items[0].fields['原文'], '(缺失原文)');
+  assert.equal(missingSource.items[1].fields['原文'], 'Last');
+  assert.equal(previewParse([source], 'whole_document').totalItems, 1);
+  assert.deepEqual(previewParse([source, translation], 'whole_document').items.map((item) => item.primaryText),
+    [source.content, translation.content]);
+  const wrapped = previewParse([{ ...source, content: '1\n00:00:01,000 --> 00:00:02,000\nHello\nworld' }]);
+  assert.equal(wrapped.items[0].fields['字幕文本'], 'Hello world');
+  const malformed = previewParse([{ ...source, content: 'Unrecognized transcript' }]);
+  assert.equal(malformed.items[0].primaryText, 'Unrecognized transcript');
+
+  const assPreview = previewParse(
+    [
+      {
+        name: 'clip.ass',
+        mimeType: 'text/plain',
+        content: `[Events]\nDialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,{\\an8}Hello world\\N你好世界`,
+        kind: 'file',
+      },
+    ],
+    'auto',
+  );
+  assert.equal(assPreview.detectedStructure, 'subtitle_entries');
+  assert.equal(assPreview.items[0].fields['原文'], 'Hello world');
+  assert.equal(assPreview.items[0].fields['译文'], '你好世界');
+
+  const subRecs = recommendActions(
+    singleSrtPreview.items.map((it, idx) => ({
+      ...it,
+      id: `sub_${idx}`,
+      workspaceId: 'ws_sub',
+      rawSourceId: 'raw_sub',
+      contentHash: `h_${idx}`,
+      itemOrder: idx + 1,
+      status: 'pending',
+      lastError: '',
+      createdAt: new Date().toISOString(),
+    })),
+    'subtitle_entries',
+  );
+  assert.equal(subRecs[0].id, 'rec_subtitle_qa');
+  assert.ok(subRecs[0].scheme.selectedFields.includes('原文'));
+  assert.ok(subRecs[0].scheme.selectedFields.includes('译文'));
+  assert.ok(subRecs[0].scheme.rules.some((r) => r.key === 'translation_quality_score' && r.questionType === 'score'));
+  assert.ok(subRecs[0].scheme.rules.some((r) => r.key === 'needs_revision' && r.questionType === 'noul'));
+  assert.ok(subRecs[0].scheme.rules.some((r) => r.key === 'translation_defect_type' && r.questionType === 'choice'));
+
+  console.log('14. Checking the sample imports documented in README...');
+  const sample = (name: string) => {
+    const { files } = scanLocalPath(path.resolve('samples', name));
+    assert.equal(files.length, 1, name);
+    return files[0];
+  };
+  const subtitles = previewParse([sample('bilingual-subtitle-qa.srt')]);
+  assert.equal(subtitles.totalItems, 8);
+  assert.ok(subtitles.items.every(({ fields }) => fields['原文'] && fields['译文']));
+  const paired = previewParse([sample('paired-ep01.en.srt'), sample('paired-ep01.zh.srt')]);
+  assert.equal(paired.totalItems, 3);
+  assert.match(paired.items[1].fields['原文'], /Never expose/);
+  assert.match(paired.items[1].fields['译文'], /暴露/);
+  const candidates = sample('candidate-screening.jsonl');
+  const records = candidates.content.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+  assert.equal(records.length, 5);
+  assert.deepEqual(previewParse([candidates]).items.map(({ fields }) => fields.id), records.map((r) => r.id));
+  const tickets = previewParse([sample('product-tickets.csv')]);
+  assert.equal(tickets.totalItems, 6);
+  assert.equal(tickets.items[5].fields['工单号'], 'TK-306');
+
+  db.flush();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  console.log('ALL SYNTHETIC ACCEPTANCE CHECKS (ITERATION 6) PASSED!');
+}
+
+main().catch((err) => {
+  console.error('Verification failed:', err);
+  process.exit(1);
+});
