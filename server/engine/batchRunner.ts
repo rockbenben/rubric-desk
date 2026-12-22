@@ -7,7 +7,7 @@ import type {
   ContentBlock,
   MaterialItem,
 } from '../../shared/types.js';
-import type { WorkbenchDB } from '../db.js';
+import { sha256, type WorkbenchDB } from '../db.js';
 import type { DecisionModelAdapter } from '../adapters/base.js';
 import {
   DailyQuotaReachedError,
@@ -172,7 +172,9 @@ export class BatchRunner {
     inputTokens: number;
   }> {
     const { workspaceId, item, rules, cloudConfig, settings, adapter, force, isTrial, rateLimiter } = params;
-    const existingVersions = this.db.getEvaluatedRuleVersions(item.id);
+    const { input: cloudInput } = buildCloudPayload(item, cloudConfig);
+    const inputSignature = sha256(JSON.stringify([adapter.id, settings.model, cloudConfig, cloudInput]));
+    const existingVersions = this.db.getEvaluatedRuleVersions(item.id, inputSignature);
     const targetRules = force
       ? rules
       : rules.filter((r) => existingVersions.get(r.id) !== r.version);
@@ -181,7 +183,6 @@ export class BatchRunner {
       return { status: 'skipped', results: [], inputTokens: 0 };
     }
 
-    const { input: cloudInput } = buildCloudPayload(item, cloudConfig);
     const { questions, keyToRule } = compileQuestions(targetRules);
     const modelId = resolveModelId(settings.model);
     const allKeys = Object.keys(questions);
@@ -231,8 +232,9 @@ export class BatchRunner {
         for (const k of batchKeys) {
           const ans = callRes.answers[k];
           if (ans) {
-            collected.push(
-              normalizeAnswer({
+            collected.push({
+              inputSignature,
+              ...normalizeAnswer({
                 workspaceId,
                 itemId: item.id,
                 rule: keyToRule[k],
@@ -241,7 +243,7 @@ export class BatchRunner {
                 inputTokens: callRes.inputTokens,
                 isTrial,
               }),
-            );
+            });
           }
         }
       } catch (err) {

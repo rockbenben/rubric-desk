@@ -150,7 +150,7 @@ export const StepReviewExport: React.FC<Props> = ({
 
   const buildExportUrl = (format: 'xlsx' | 'csv' | 'json' | 'md') => {
     const base = `/api/workspaces/${workspaceId}/export?format=${format}`;
-    if (exportFilteredOnly && isFiltered && filteredItems.length > 0 && filteredItems.length < items.length) {
+    if (exportFilteredOnly && isFiltered && filteredItems.length < items.length) {
       return `${base}&itemIds=${encodeURIComponent(filteredItems.map((i) => i.id).join(','))}`;
     }
     return base;
@@ -204,7 +204,7 @@ export const StepReviewExport: React.FC<Props> = ({
     setNotice('');
     try {
       const threshold = Math.max(0.85, lowConfidenceThreshold);
-      const res = await api.bulkApproveReviews(workspaceId, threshold);
+      const res = await api.bulkApproveReviews(workspaceId, threshold, filteredItems.map(item => item.id));
       await onReviewed();
       setNotice(`已一键批量确认 ${res.approvedCount} 条高置信度（≥${Math.round(threshold * 100)}%）结果，剩余低置信度条目可重点复核。`);
     } finally {
@@ -221,8 +221,8 @@ export const StepReviewExport: React.FC<Props> = ({
               <h3 className="card-title">规则结论分布总览</h3>
               <p className="card-sub">已自动融合人工改判结论，点击任意结论条可快速筛选对应材料。</p>
             </div>
-            <button className="btn btn-soft btn-sm" disabled={saving} onClick={handleBulkApprove}>
-              一键确认高置信度结果（≥85%）
+            <button className="btn btn-soft btn-sm" disabled={saving || !filteredItems.length} onClick={handleBulkApprove}>
+              确认{isFiltered ? "筛选范围" : "全部材料"}内高置信度结果（≥{Math.round(Math.max(0.85, lowConfidenceThreshold) * 100)}%）
             </button>
           </div>
           <div className="grid-3">
@@ -304,16 +304,16 @@ export const StepReviewExport: React.FC<Props> = ({
                 仅导出当前筛选（{filteredItems.length} 条）
               </label>
             )}
-            <a className="btn btn-primary btn-sm" href={buildExportUrl('xlsx')} download>
+            <a className="btn btn-primary btn-sm" aria-disabled={exportFilteredOnly && !filteredItems.length} href={exportFilteredOnly && !filteredItems.length ? undefined : buildExportUrl('xlsx')} download>
               导出 Excel (.xlsx)
             </a>
-            <a className="btn btn-soft btn-sm" href={buildExportUrl('csv')} download>
+            <a className="btn btn-soft btn-sm" aria-disabled={exportFilteredOnly && !filteredItems.length} href={exportFilteredOnly && !filteredItems.length ? undefined : buildExportUrl('csv')} download>
               导出 CSV
             </a>
-            <a className="btn btn-sm" href={buildExportUrl('json')} download>
+            <a className="btn btn-sm" aria-disabled={exportFilteredOnly && !filteredItems.length} href={exportFilteredOnly && !filteredItems.length ? undefined : buildExportUrl('json')} download>
               导出 JSON
             </a>
-            <a className="btn btn-sm" href={buildExportUrl('md')} download>
+            <a className="btn btn-sm" aria-disabled={exportFilteredOnly && !filteredItems.length} href={exportFilteredOnly && !filteredItems.length ? undefined : buildExportUrl('md')} download>
               导出 Markdown
             </a>
           </div>
@@ -466,13 +466,14 @@ export const StepReviewExport: React.FC<Props> = ({
                           <div className="row">
                             <button
                               className="btn btn-sm"
-                              disabled={saving}
+                              disabled={saving || !res}
                               onClick={() => handleSaveReview(item.id, rule.id, 'approved', res?.verdictLabel || '', '')}
                             >
                               确认无误
                             </button>
                             <button
                               className="btn btn-sm"
+                              disabled={saving || !res}
                               onClick={() => {
                                 setEditingKey(isEditing ? null : key);
                                 setOverrideVal(rev?.overrideVerdict || res?.verdictLabel || '');

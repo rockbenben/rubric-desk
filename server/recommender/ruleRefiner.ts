@@ -239,7 +239,7 @@ export function buildRedactedSampleSnippets(
 }
 
 function buildRefinerPrompt(goal: string, samples: string[]): { system: string; user: string } {
-  const system = `你是 MaterialDesk 的规则设计师。你的唯一任务是把用户的自然语言目标，结合最多 3 条脱敏材料样本，转换为严格符合 Gemini Decision 2 规范的 JSON 规则数组。
+  const system = `你是 DecisionDesk 的规则设计师。你的唯一任务是把用户的自然语言目标，结合最多 3 条脱敏材料样本，转换为严格符合 Gemini Decision 2 规范的 JSON 规则数组。
 只输出纯 JSON（不要 markdown 代码块或额外解释），格式如下：
 {
   "summary": "一句中文说明拆解思路",

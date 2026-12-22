@@ -137,6 +137,7 @@ export interface DecisionResult {
   itemId: string;
   ruleId: string;
   ruleVersion: number;
+  inputSignature?: string;
   questionType: QuestionType;
   noulProb?: number;
   choiceValue?: string;

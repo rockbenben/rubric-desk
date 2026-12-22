@@ -1,0 +1,285 @@
+import { useEffect, useRef, useState } from 'react';
+import { ArrowRight, BookmarkPlus, Check, ChevronRight, CircleHelp, Copy, FileCheck2, History, ImagePlus,
+  Inbox, ListOrdered, MessageSquareText, Pencil, Plus, Search, ShieldCheck, Star, Trash2, X, Zap } from 'lucide-react';
+import type { AppSettings, ProcessingScheme } from '../../shared/types';
+import { presets, question, type QuickRecord, type Template } from '../../shared/quick';
+import { api } from '../api';
+import type { Capture } from '../../shared/capture';
+import { DesktopShortcuts } from './DesktopShortcuts';
+import { TemplateEditor } from './TemplateEditor';
+
+export type Page = 'quick' | 'library' | 'batch' | 'history';
+const icons = [MessageSquareText, ListOrdered, Inbox, ShieldCheck, FileCheck2, Copy];
+const labels = { noul: '是非', choice: '分类', score: '评分' };
+const blank: Template = { name: '', description: '', category: '我的模板', selectedFields: [], rules: [question('')] };
+const date = (s: string) => new Date(s).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+export function Daily({ page, navigate, schemes, reload, settings }: {
+  page: Page;
+  navigate: (page: Page) => void;
+  schemes: ProcessingScheme[];
+  reload: () => Promise<void>;
+  settings: AppSettings;
+}) {
+  const [pending, setPending] = useState<Capture>();
+  const [text, setText] = useState('');
+  const [image, setImage] = useState<string>();
+  const [custom, setCustom] = useState('');
+  const [snapshot, setSnapshot] = useState<ProcessingScheme>();
+  const [selected, setSelected] = useState('');
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState('全部');
+  const [stars, setStars] = useState<string[]>(() => JSON.parse(localStorage.getItem('desk-stars') || '[]'));
+  const [history, setHistory] = useState<QuickRecord[]>([]);
+  const [record, setRecord] = useState<QuickRecord>();
+  const [editor, setEditor] = useState<{ value: Template; id?: string }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const file = useRef<HTMLInputElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const templates = [...schemes, ...presets].sort((a, b) => Number(stars.includes(b.id)) - Number(stars.includes(a.id)));
+  const choices = snapshot ? [snapshot, ...templates] : templates;
+  const active = choices.find(t => t.id === selected);
+  const library = page === 'library';
+  const quick = page === 'quick';
+  const cloud = settings.adapterMode === 'gemini';
+  const query = search.trim().toLowerCase();
+  const showError = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+  useEffect(() => { api.history().then(setHistory).catch(showError); }, []);
+  useEffect(() => { setSearch(''); }, [page]);
+  const useTemplate = (id: string) => {
+    if (record) {
+      setText(record.text);
+      setImage(record.image);
+    }
+    setSelected(id);
+    setRecord(undefined);
+    setError('');
+    navigate('quick');
+    requestAnimationFrame(() => field.current?.focus());
+  };
+  const attach = async (f: File) => {
+    setError('');
+    if (/\.(txt|md|csv|json)$/i.test(f.name) && f.size <= 100000) {
+      setText(await f.text());
+      return;
+    }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type) || f.size > 5242880) {
+      setError('请选择 5 MB 以内的 PNG、JPEG、WebP 图片或 100 KB 以内的纯文本文件。其他文件请使用批量处理。');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => setImage(String(reader.result));
+    reader.onerror = () => setError('无法读取图片，请重新选择。');
+    reader.readAsDataURL(f);
+  };
+  const customTemplate = { ...blank, rules: [question(custom.trim().slice(0, 48), custom.trim())] };
+  const canRun = !busy && Boolean(text.trim() || image) && Boolean(active || custom.trim());
+  const run = async () => {
+    if (!canRun) return;
+    if (cloud && !window.confirm('将向 Gemini 发送脱敏后的正文、问题及示例，以及分类或评分标准。' +
+      (image ? '图片将原样发送，请先检查敏感内容。' : '') + '确认继续？')) return;
+    setBusy(true);
+    setError('');
+    try {
+      const result = await api.judge({ text, image, mode: settings.adapterMode,
+        template: active ?? { ...customTemplate, name: custom.trim().slice(0, 48) } });
+      setHistory(old => [result, ...old]);
+      setRecord(result);
+    } catch (e) { showError(e); } finally { setBusy(false); }
+  };
+  const open = async (item: QuickRecord) => {
+    try {
+      const loaded = item.hasImage ? await api.getQuick(item.id) : item;
+      setRecord(loaded);
+      setError('');
+      navigate('quick');
+      window.scrollTo(0, 0);
+    } catch (e) { showError(e); }
+  };
+  const review = async (ruleId: string, value: string) => {
+    if (!record || busy || !value.trim()) return;
+    setBusy(true);
+    try {
+      const next = await api.reviewQuick(record.id, ruleId, value);
+      setHistory(old => old.map(h => h.id === next.id ? next : h));
+      setRecord(next);
+    } catch (e) { showError(e); } finally { setBusy(false); }
+  };
+  const visible = library ? templates.filter(t =>
+    (filter === '全部' || (filter === '收藏' ? stars.includes(t.id) : filter === '我的' ? schemes.includes(t) : presets.includes(t))) &&
+    [t.name, t.description, ...t.rules.map(r => r.instructions)].join(' ').toLowerCase().includes(query)) : templates.slice(0, 4);
+  const recent = quick ? history.slice(0, 3) : history.filter(h =>
+    [h.template.name, h.text, ...Object.values(h.reviews)].join(' ').toLowerCase().includes(query));
+  const applyCapture = (capture: Capture) => {
+    setText(capture.text);
+    setImage(capture.image);
+    setRecord(undefined);
+    setError('');
+    setPending(undefined);
+    navigate('quick');
+    requestAnimationFrame(() => {
+      window.scrollTo(0, 0);
+      field.current?.focus();
+    });
+  };
+  const receive = (capture: Capture) => {
+    if (busy || editor || pending || document.querySelector('.modal-backdrop') || (!record && (text || image))) {
+      setPending(capture);
+      if (!editor) {
+        navigate('quick');
+        window.scrollTo(0, 0);
+      }
+    } else {
+      applyCapture(capture);
+    }
+  };
+  return <main className="daily" hidden={page === 'batch'}>
+    <div className="desk-line daily-title">
+      <h1>{library ? '判断模板库' : quick ? record ? '判断结果' : '快速判断' : '判断历史'}</h1>
+      {library ? <button className="btn btn-primary" onClick={() => setEditor({ value: blank })}><Plus size={16}/>新建模板</button>
+        : quick && record ? <button className="btn" disabled={busy} onClick={() => {
+          setText(''); setImage(undefined); setRecord(undefined); setError('');
+          requestAnimationFrame(() => field.current?.focus());
+        }}><Plus size={16}/>新判断</button>
+        : <span className="privacy"><ShieldCheck size={16}/>{cloud ? '发送前脱敏，图片除外' : '本地模拟，仅供体验'}</span>}
+    </div>
+    {pending && <div className="desk-line capture-pending" role="status">
+      <span>收到{pending.image ? '截图' : '选中文字'}，要替换当前材料吗？</span>
+      <button className="btn" onClick={() => setPending(undefined)}>忽略</button>
+      <button className="btn btn-primary" disabled={busy} onClick={() => applyCapture(pending)}>使用新材料</button>
+    </div>}
+    {error && <p role="alert">{error}</p>}
+    {!quick && <div className="desk-line tools">
+      {library && <div>{['全部', '我的', '收藏', '内置'].map(tab =>
+        <button key={tab} className="plain" aria-pressed={tab === filter} onClick={() => setFilter(tab)}>{tab}</button>)}</div>}
+      <label><Search size={16}/><input placeholder={library ? '搜索模板或问题' : '搜索材料、模板或复核结论'}
+        value={search} onChange={e => setSearch(e.target.value)}/></label>
+    </div>}
+    {quick && !record && <section className="composer" onDragOver={e => e.preventDefault()}
+      onDrop={e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) void attach(f); }}
+      onPaste={e => { const f = e.clipboardData.files[0]; if (f) { e.preventDefault(); void attach(f); } }}
+      onKeyDown={e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') void run(); }}>
+      <textarea ref={field} aria-label="判断内容" value={text} disabled={busy} onChange={e => setText(e.target.value)}
+        placeholder="在这里输入或粘贴要判断的内容，也可以直接粘贴截图…"/>
+      {image && <div className="attachment"><img src={image} alt="待判断图片"/><button className="plain" aria-label="移除图片" onClick={() => setImage(undefined)}><X size={16}/></button></div>}
+      <div className="desk-line file-line">
+        <input ref={file} type="file" hidden accept="image/png,image/jpeg,image/webp,.txt,.md,.csv,.json"
+          onChange={e => { const f = e.target.files?.[0]; if (f) void attach(f); e.target.value = ''; }}/>
+        <button className="plain" onClick={() => file.current?.click()}><ImagePlus size={17}/>添加图片或文本</button>
+        <span>{text.length} 字</span>
+      </div>
+      <div className="ask">
+        <div className="question-row">
+          <CircleHelp size={18}/>
+          {active ? <details><summary>{active.name} · {active.rules.filter(r => r.enabled).length} 个问题</summary>
+            {active.rules.filter(r => r.enabled).map((r,i) => <p key={i}>{r.instructions} {r.examples.map(ex => ex.text).join(' ')}</p>)}
+          </details> : <input aria-label="判断问题" value={custom} disabled={busy} onChange={e => setCustom(e.target.value)}
+            placeholder="想判断什么？例如，这条消息需要今天回复吗？"/>}
+          {active ? <button className="plain" aria-label="取消模板" onClick={() => setSelected('')}><X size={17}/></button>
+            : <button className="plain" title="保存为模板" aria-label="保存为模板" onClick={() => setEditor({ value: customTemplate })}><BookmarkPlus size={18}/></button>}
+        </div>
+        <div className="desk-line">
+          <select aria-label="选择模板" value={active?.id ?? ''} onChange={e => setSelected(e.target.value)}>
+            <option value="">自定义是非判断</option>
+            {choices.map(t => <option value={t.id} key={t.id}>{t.name}</option>)}
+          </select>
+          <button disabled={!canRun} className="btn btn-primary run" onClick={run}><Zap size={17}/>{busy ? '判断中…' : cloud ? '发送并判断' : '开始判断'}<kbd>Ctrl ↵</kbd></button>
+        </div>
+      </div>
+    </section>}
+    {quick && record && <section className="answer">
+      <div className="desk-line"><h2>{record.template.name}</h2><small>{record.mode === 'mock' ? '本地模拟' : record.results[0].model} · {date(record.createdAt)}</small></div>
+      <p className="source">{record.text}</p>
+      {record.image && <img src={record.image} alt="原始图片"/>}
+      {record.results.map((r, i) => <article key={r.id}>
+        <h3>{record.template.rules[i].name}</h3>
+        <div className="desk-line">
+          <strong>{r.verdictLabel}</strong>
+          <span className={r.confidence < settings.lowConfidenceThreshold ? 'warn' : ''}>
+            {r.confidence < settings.lowConfidenceThreshold && '建议复核 · '}置信度 {Math.round(r.confidence * 100)}%</span>
+        </div>
+        <div className="desk-line">
+          <span>{record.reviews[r.ruleId] ? '已复核 · ' + record.reviews[r.ruleId] : '待复核'}</span>
+          <div><button className="plain" disabled={busy} onClick={() => review(r.ruleId, r.verdictLabel)}><Check size={16}/>确认</button>
+            <button className="plain" disabled={busy} onClick={() => review(r.ruleId, window.prompt('输入正确结论', record.reviews[r.ruleId] || '') || '')}><Pencil size={15}/>纠正</button></div>
+        </div>
+      </article>)}
+      <div className="desk-line">
+        <button className="btn" disabled={busy} onClick={() => {
+          setText(record.text); setImage(record.image); setRecord(undefined);
+          if (record.template.rules[0].key === 'question') {
+            setCustom(record.template.rules[0].instructions);
+            setSelected('');
+          } else {
+            setSnapshot({ ...record.template, id: 'snapshot', createdAt: record.createdAt, updatedAt: record.createdAt,
+              name: record.template.name.replace(/（历史版本）$/, '') + '（历史版本）' });
+            setSelected('snapshot');
+          }
+        }}>重新编辑材料</button>
+        <button className="btn" onClick={() => setEditor({ value: record.template })}><BookmarkPlus size={16}/>另存为模板</button>
+      </div>
+    </section>}
+    <DesktopShortcuts onCapture={receive}/>
+    {(quick || library) && <>
+      {quick && <div className="desk-line section-title"><h2>常用模板</h2>
+        <button className="plain" onClick={() => navigate('library')}>全部模板<ChevronRight size={15}/></button></div>}
+      <div className="template-grid">
+        {visible.map(t => {
+          const index = presets.indexOf(t);
+          const Icon = icons[index] ?? FileCheck2;
+          const starred = stars.includes(t.id);
+          return <article key={t.id} className={active?.id === t.id ? 'picked' : ''}>
+            <button className="template-pick" onClick={() => useTemplate(t.id)}>
+              <span className={'tile tile' + index}><Icon size={20}/></span>
+              <strong>{t.name}</strong>
+              <span>{t.description || t.rules[0]?.instructions}</span>
+              {library && <small>{index < 0 ? '我的' : '内置'} · {t.rules.map(r => labels[r.questionType]).join(' / ')}</small>}
+            </button>
+            <button className="plain favorite" aria-label={'收藏' + t.name} aria-pressed={starred} onClick={() => {
+              const next = starred ? stars.filter(s => s !== t.id) : [t.id, ...stars];
+              setStars(next); localStorage.setItem('desk-stars', JSON.stringify(next));
+            }}><Star size={16} fill={starred ? 'currentColor' : 'none'}/></button>
+            {library && <div className="desk-line">
+              <button className="plain" onClick={() => setEditor({ value: t, id: index < 0 ? t.id : undefined })}>
+                <Pencil size={14}/>{index < 0 ? '编辑' : '复制编辑'}</button>
+              {index < 0 && <button className="plain" aria-label={'删除' + t.name} onClick={async () => {
+                if (!confirm('删除模板「' + t.name + '」？已完成的判断会保留。')) return;
+                try { await api.deleteScheme(t.id); await reload(); } catch (e) { showError(e); }
+              }}><Trash2 size={15}/></button>}
+              <button className="plain" onClick={() => useTemplate(t.id)}>使用<ArrowRight size={14}/></button>
+            </div>}
+          </article>;
+        })}
+      </div>
+      {!visible.length && <p className="empty">没有匹配的模板，可新建模板或更改筛选条件。</p>}
+    </>}
+    {!library && <>
+      {quick && <div className="desk-line section-title"><h2>最近判断</h2>
+        <button className="plain" onClick={() => navigate('history')}>全部历史<ChevronRight size={15}/></button></div>}
+      <section className="recent">
+        {!recent.length && <p className="empty"><History size={20}/>{query ? '没有匹配的记录' : '完成判断后，材料和结果会保存在本机'}</p>}
+        {recent.map(h => <div className="desk-line" key={h.id}>
+          <button onClick={() => open(h)}>
+            <span>{h.text.trim() || '图片判断'}</span><span>{h.template.name}</span>
+            <b>{h.reviews[h.results[0].ruleId] || h.results[0].verdictLabel}{h.results.length > 1 && ' 等'}</b>
+            <small>{h.mode === 'mock' && '模拟 · '}{date(h.createdAt)}</small>
+          </button>
+          {!quick && <button className="plain" aria-label="删除记录" onClick={async () => {
+            if (!confirm('删除这条本地判断记录和原始材料？')) return;
+            try {
+              await api.deleteQuick(h.id); setHistory(history.filter(item => item.id !== h.id));
+              if (record?.id === h.id) setRecord(undefined);
+            } catch (e) { showError(e); }
+          }}><Trash2 size={16}/></button>}
+        </div>)}
+      </section>
+    </>}
+    {editor && <TemplateEditor initial={editor.value} close={() => setEditor(undefined)} onSave={async value => {
+      const saved = await api.saveScheme(value, editor.id);
+      await reload();
+      if (quick) useTemplate(saved.id);
+      else { setFilter('我的'); setSearch(''); }
+    }}/>}
+  </main>;
+}

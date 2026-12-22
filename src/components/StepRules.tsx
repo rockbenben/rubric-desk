@@ -257,7 +257,7 @@ export const StepRules: React.FC<Props> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `materialdesk-scheme-${Date.now()}.json`;
+    a.download = `decision-desk-scheme-${Date.now()}.json`;
     a.click();
     URL.revokeObjectURL(url);
     setMsg('已导出方案 JSON 文件，可在其他工作区导入复用。');
@@ -663,7 +663,7 @@ export const StepRules: React.FC<Props> = ({
 
           <div className="card">
             <div className="space-between" style={{ marginBottom: 8 }}>
-              <h3 className="card-title">方案复用库</h3>
+              <h3 className="card-title">判断模板库</h3>
               <div className="row">
                 <button className="btn btn-sm" disabled={rules.length === 0} onClick={handleExportSchemeJson}>
                   导出 JSON
@@ -689,7 +689,7 @@ export const StepRules: React.FC<Props> = ({
                 onChange={(e) => setSchemeName(e.target.value)}
               />
               <button className="btn btn-sm" disabled={!schemeName.trim() || rules.length === 0} onClick={handleSaveScheme}>
-                保存为复用方案
+                保存为判断模板
               </button>
             </div>
             {schemes.length > 0 && (

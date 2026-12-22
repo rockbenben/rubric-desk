@@ -1,8 +1,9 @@
 {
-  "productName": "MaterialDesk",
+  "productName": "DecisionDesk",
   "version": "0.1.0",
   "identifier": "app.materialdesk.workbench",
   "build": {
+    "devUrl": "http://localhost:5173",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
@@ -10,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "MaterialDesk — 本地 AI 材料处理工作台",
+        "title": "DecisionDesk — AI 工作判断助手",
         "width": 1280,
         "height": 860,
         "minWidth": 960,

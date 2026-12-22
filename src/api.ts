@@ -1,3 +1,4 @@
+import type { QuickInput, QuickRecord } from '../shared/quick';
 import type {
   AppSettings,
   BatchRunProgress,
@@ -38,6 +39,12 @@ export interface WorkspaceDetailResponse {
 }
 
 export const api = {
+  judge: (input: QuickInput) => request<QuickRecord>('/api/quick', { method: 'POST', body: JSON.stringify(input) }),
+  history: () => request<QuickRecord[]>('/api/quick'),
+  getQuick: (id: string) => request<QuickRecord>(`/api/quick/${id}`),
+  reviewQuick: (id: string, ruleId: string, verdict: string) =>
+    request<QuickRecord>(`/api/quick/${id}`, { method: 'PATCH', body: JSON.stringify({ ruleId, verdict }) }),
+  deleteQuick: (id: string) => request(`/api/quick/${id}`, { method: 'DELETE' }),
   getSettings: () => request<AppSettings & { hasApiKey: boolean; hasRefinerApiKey?: boolean }>('/api/settings'),
   saveSettings: (patch: Partial<AppSettings>) =>
     request<AppSettings & { hasApiKey: boolean; hasRefinerApiKey?: boolean }>('/api/settings', {
@@ -149,10 +156,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  bulkApproveReviews: (workspaceId: string, minConfidence?: number) =>
+  bulkApproveReviews: (workspaceId: string, minConfidence?: number, itemIds?: string[]) =>
     request<{ approvedCount: number }>(`/api/workspaces/${workspaceId}/reviews/bulk-approve`, {
       method: 'POST',
-      body: JSON.stringify({ minConfidence }),
+      body: JSON.stringify({ minConfidence, itemIds }),
     }),
 
   applyScheme: (
@@ -203,10 +210,10 @@ export const api = {
     }),
 
   listSchemes: () => request<{ schemes: ProcessingScheme[] }>('/api/schemes'),
-  saveScheme: (scheme: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>) =>
+  saveScheme: (scheme: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, editId?: string) =>
     request<ProcessingScheme>('/api/schemes', {
       method: 'POST',
-      body: JSON.stringify(scheme),
+      body: JSON.stringify({ ...scheme, editId }),
     }),
   deleteScheme: (id: string) => request<{ ok: boolean }>(`/api/schemes/${id}`, { method: 'DELETE' }),
 };

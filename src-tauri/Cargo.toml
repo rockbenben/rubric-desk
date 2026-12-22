@@ -1,12 +1,12 @@
 [package]
-name = "materialdesk"
+name = "decision-desk"
 version = "0.1.0"
-description = "MaterialDesk — Local-first AI material processing workbench powered by Gemini Decision 2"
-authors = ["MaterialDesk"]
+description = "DecisionDesk — Local-first AI decision workbench powered by Gemini Decision 2"
+authors = ["DecisionDesk"]
 edition = "2021"
 
 [lib]
-name = "materialdesk_lib"
+name = "decisiondesk_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

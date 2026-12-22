@@ -1,0 +1,90 @@
+import { Router } from 'express';
+import type { ContentBlock, DecisionRule } from '../shared/types.js';
+import type { QuickInput, QuickRecord } from '../shared/quick.js';
+import { uid, type WorkbenchDB } from './db.js';
+import { createAdapter } from './engine/batchRunner.js';
+import { applyLocalPiiRedaction } from './engine/payloadBuilder.js';
+import { compileQuestions, normalizeAnswer } from './engine/questionBuilder.js';
+import { MAX_QUESTIONS_PER_BATCH, resolveModelId } from './adapters/geminiDecision.js';
+
+const redact = (text: string) =>
+  applyLocalPiiRedaction(text, { maskEmail: true, maskPhone: true, maskIdCard: true }).text;
+
+export function quickRouter(db: WorkbenchDB) {
+  const router = Router();
+  router.get('/', (_req, res) => res.json(db.listQuick()));
+  router.get('/:id', (req, res) => {
+    const record = db.getQuick(req.params.id);
+    if (!record) return res.status(404).json({ error: '记录已删除' });
+    res.json(record);
+  });
+  router.delete('/:id', (req, res) => {
+    db.deleteQuick(req.params.id);
+    res.json({ ok: true });
+  });
+  router.patch('/:id', (req, res) => {
+    const record = db.getQuick(req.params.id);
+    if (!record) return res.status(404).json({ error: '记录已删除' });
+    const { ruleId, verdict } = req.body;
+    if (!record.results.some(r => r.ruleId === ruleId) || typeof verdict !== 'string' || !verdict.trim()) {
+      return res.status(400).json({ error: '请选择有效结论' });
+    }
+    record.reviews[ruleId] = verdict.trim();
+    db.saveQuick(record);
+    res.json(record);
+  });
+
+  router.post('/', async (req, res) => {
+    try {
+      const { text, image, template, mode } = req.body as QuickInput;
+      const settings = db.getSettings();
+      if (mode !== settings.adapterMode) throw new Error('引擎已切换，请刷新后重新确认。');
+      if (mode === 'gemini' && !settings.geminiApiKey.trim()) throw new Error('请先在设置中填写 Gemini API Key。');
+      if (typeof text !== 'string' || (!text.trim() && !image)) throw new Error('请输入文字或添加图片。');
+      const input: ContentBlock[] = [];
+      if (text.trim()) input.push({ type: 'text', text: redact(text) });
+      if (image !== undefined) {
+        if (typeof image !== 'string' || !/^data:image\/(png|jpeg|webp);base64,[a-zA-Z0-9+/]+=*$/.test(image)) {
+          throw new Error('仅支持 PNG、JPEG、WebP 图片。');
+        }
+        const [header, data] = image.split(',');
+        if (Buffer.byteLength(data, 'base64') > 5 * 1024 * 1024) throw new Error('图片不能超过 5 MB。');
+        input.push({ type: 'image', mime_type: header.slice(5, -7), data });
+      }
+      const enabled = template.rules.filter(rule => rule.enabled);
+      if (!enabled.length || enabled.length > MAX_QUESTIONS_PER_BATCH) throw new Error('请检查模板中的问题数量。');
+      const id = uid('quick');
+      const createdAt = new Date().toISOString();
+      const rules: DecisionRule[] = enabled.map((rule, i) => {
+        if (!rule.instructions.trim() || !['noul', 'choice', 'score'].includes(rule.questionType)) {
+          throw new Error('请填写判断问题并选择题型。');
+        }
+        return { ...rule, id: uid('q'), key: 'q_' + i, workspaceId: '', version: 1, createdAt, updatedAt: createdAt };
+      });
+      const { questions, keyToRule } = compileQuestions(rules);
+      for (const q of Object.values(questions)) q.instructions = redact(q.instructions);
+      const response = await createAdapter(settings).evaluate({
+        model: resolveModelId(settings.model), input: image ? input : redact(text), questions,
+      });
+      db.addUsage(response.inputTokens);
+      const results = Object.entries(keyToRule).map(([key, rule]) => {
+        const answer = response.answers[key];
+        if (!answer || answer.type !== rule.questionType) throw new Error('模型返回的结果不完整，请重试。');
+        return {
+          ...normalizeAnswer({ workspaceId: '', itemId: id, rule, answer, model: response.model,
+            inputTokens: response.inputTokens, isTrial: false }),
+          id: uid('result'), createdAt,
+        };
+      });
+      const record: QuickRecord = {
+        id, createdAt, mode, text, image, hasImage: Boolean(image), results, reviews: {},
+        template: { ...template, rules: enabled },
+      };
+      db.saveQuick(record);
+      res.status(201).json(record);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : '判断失败，请重试。' });
+    }
+  });
+  return router;
+}

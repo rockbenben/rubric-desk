@@ -38,7 +38,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building MaterialDesk desktop app")
+        .expect("error while building DecisionDesk desktop app")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 let state = app_handle.state::<BackendProcess>();

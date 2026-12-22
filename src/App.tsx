@@ -1,3 +1,6 @@
+import { Layers, LayoutGrid, Settings, History, Zap } from 'lucide-react';
+import { Daily, type Page } from './components/Daily';
+import { presets } from '../shared/quick';
 import React, { useCallback, useEffect, useState } from 'react';
 import type {
   AppSettings,
@@ -24,6 +27,7 @@ const STEPS: Array<{ id: StepId; num: number; label: string }> = [
 ];
 
 export default function App() {
+  const [page, setPage] = useState<Page>('quick');
   const [step, setStep] = useState<StepId>('import');
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [activeId, setActiveId] = useState<string>('');
@@ -46,10 +50,20 @@ export default function App() {
     setWorkspaces(wsList.workspaces);
   }, []);
 
+  const refreshBatch = useCallback(() => loadWorkspaceDetail(activeId), [activeId, loadWorkspaceDetail]);
+  const reloadTemplates = async () => setSchemes((await api.listSchemes()).schemes);
+
+  const [startupError, setStartupError] = useState('');
+  useEffect(() => {
+    Promise.all([api.getSettings(), api.listSchemes()]).then(([s, list]) => {
+      setSettings(s);
+      setSchemes(list.schemes);
+    }).catch(e => setStartupError(String(e)));
+  }, []);
+
   const refreshAll = useCallback(async () => {
-    const [{ workspaces: list }, s] = await Promise.all([api.listWorkspaces(), api.getSettings()]);
+    const { workspaces: list } = await api.listWorkspaces();
     setWorkspaces(list);
-    setSettings(s);
     const targetId = activeId && list.some((w) => w.id === activeId) ? activeId : list[0]?.id || '';
     if (targetId) {
       setActiveId(targetId);
@@ -58,8 +72,8 @@ export default function App() {
   }, [activeId, loadWorkspaceDetail]);
 
   useEffect(() => {
-    refreshAll();
-  }, []);
+    if (page === 'batch' && !detail) void refreshAll().catch(e => setStartupError(String(e)));
+  }, [page, detail, refreshAll]);
 
   const handleCreateWorkspace = async () => {
     const name = window.prompt('请输入新工作区名称：', `材料处理 ${workspaces.length + 1}`);
@@ -97,16 +111,28 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-badge">MD</div>
-          <div>
-            <h1>MaterialDesk</h1>
-            <p>本地 AI 材料处理工作台 · Gemini Decision 2</p>
-          </div>
+      <header className="desk-header">
+        <div className="wordmark">
+          <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
+            <path fill="currentColor" d="M3 8Q3 2 9 2H18A16 16 0 1 1 18 34H9Q3 34 3 28Z"/>
+            <path d="m10 18 5 5 11-12" stroke="white" fill="none" strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round"/>
+          </svg>DecisionDesk
         </div>
-
-        <div className="topbar-controls">
+        <nav aria-label="主导航">
+          {([['quick', '快速判断', Zap], ['library', '模板库', LayoutGrid], ['batch', '批量处理', Layers],
+            ['history', '判断历史', History]] as const).map(([key, label, Icon]) =>
+            <button key={key} aria-current={page === key ? 'page' : undefined} onClick={() => setPage(key)}>
+              <Icon size={17}/>{label}
+            </button>)}
+        </nav>
+        <button className="engine" onClick={() => setShowSettings(true)} aria-label="引擎设置">
+          <span>{settings?.adapterMode === 'gemini' ? settings.model : '本地模拟'}</span><Settings size={18}/>
+        </button>
+      </header>
+      {startupError && <p role="alert" className="card">本地服务加载失败，请刷新重试。{startupError}</p>}
+      {settings && <Daily page={page} navigate={setPage} schemes={schemes} reload={reloadTemplates} settings={settings}/>}
+      <div hidden={page !== 'batch'}>
+        <div className="topbar-controls batch-controls">
           <select
             className="select"
             style={{ width: 'auto', minWidth: 180 }}
@@ -131,11 +157,7 @@ export default function App() {
           <button className="btn btn-sm" disabled={!detail} onClick={handleDeleteWorkspace}>
             删除
           </button>
-          <button className="btn btn-sm" onClick={() => setShowSettings(true)}>
-            {settings?.adapterMode === 'gemini' ? `云端：${settings.model}` : '本地模拟模式'} · 设置
-          </button>
         </div>
-      </header>
 
       <nav className="stepper">
         {STEPS.map((s) => (
@@ -170,7 +192,7 @@ export default function App() {
                 workspaceId={detail.workspace.id}
                 rules={detail.rules}
                 recommendations={recommendations}
-                schemes={schemes}
+                schemes={[...schemes, ...presets]}
                 selectedFields={detail.workspace.cloudConfig.selectedFields}
                 onChanged={() => loadWorkspaceDetail(detail.workspace.id)}
                 onNext={() => setStep('trial')}
@@ -193,7 +215,7 @@ export default function App() {
               <StepBatchRun
                 workspaceId={detail.workspace.id}
                 items={detail.items}
-                onRefresh={() => loadWorkspaceDetail(detail.workspace.id)}
+                onRefresh={refreshBatch}
                 onNext={() => setStep('review')}
               />
             )}
@@ -212,6 +234,7 @@ export default function App() {
           </>
         )}
       </main>
+      </div>
 
       {showSettings && settings && (
         <SettingsModal

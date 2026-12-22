@@ -1,3 +1,4 @@
+import type { QuickRecord } from '../shared/quick.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -192,11 +193,24 @@ export class WorkbenchDB {
         input_tokens INTEGER NOT NULL DEFAULT 0
       );
 
+      CREATE TABLE IF NOT EXISTS quick_history (
+        id TEXT PRIMARY KEY, snapshot TEXT NOT NULL, image TEXT, created_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS idx_items_ws ON material_items(workspace_id, item_order);
       CREATE INDEX IF NOT EXISTS idx_rules_ws ON decision_rules(workspace_id);
       CREATE INDEX IF NOT EXISTS idx_results_ws ON decision_results(workspace_id, item_id);
       CREATE INDEX IF NOT EXISTS idx_reviews_ws ON human_reviews(workspace_id, item_id);
     `);
+    if (!this.queryAll<{ name: string }>('PRAGMA table_info(decision_results)').some(c => c.name === 'input_signature')) {
+      this.db.run("ALTER TABLE decision_results ADD COLUMN input_signature TEXT NOT NULL DEFAULT ''");
+    }
+    if (!this.queryAll<{ name: string }>('PRAGMA table_info(human_reviews)').some(c => c.name === 'result_id')) {
+      this.db.run('ALTER TABLE human_reviews ADD COLUMN result_id TEXT');
+      this.db.run(`UPDATE human_reviews SET result_id = (
+        SELECT id FROM decision_results d WHERE d.item_id = human_reviews.item_id
+        AND d.rule_id = human_reviews.rule_id AND d.created_at <= human_reviews.updated_at
+      )`);
+    }
   }
 
   saveSync(): void {
@@ -629,9 +643,12 @@ export class WorkbenchDB {
   ): DecisionRule {
     const now = new Date().toISOString();
     const id = uid('rule');
-    const cleanKey = (input.key || id)
+    let cleanKey = (input.key || id)
       .replace(/[^A-Za-z0-9_-]/g, '_')
       .slice(0, 64);
+    if (this.queryOne('SELECT id FROM decision_rules WHERE workspace_id = ? AND rule_key = ?', [workspaceId, cleanKey])) {
+      cleanKey = id;
+    }
     this.exec(
       `INSERT INTO decision_rules
        (id, workspace_id, rule_key, name, question_type, instructions, noul_criteria_json, noul_threshold, choice_criteria_json, score_criteria_json, examples_json, enabled, version, created_at, updated_at)
@@ -668,6 +685,7 @@ export class WorkbenchDB {
     const cur = this.hydrateRule(row);
     const now = new Date().toISOString();
     const bumpVersion =
+      patch.noulThreshold !== undefined ||
       patch.instructions !== undefined ||
       patch.questionType !== undefined ||
       patch.noulCriteria !== undefined ||
@@ -714,10 +732,10 @@ export class WorkbenchDB {
     this.saveSync();
   }
 
-  getEvaluatedRuleVersions(itemId: string): Map<string, number> {
+  getEvaluatedRuleVersions(itemId: string, signature: string): Map<string, number> {
     const rows = this.queryAll<{ rule_id: string; rule_version: number }>(
-      'SELECT rule_id, rule_version FROM decision_results WHERE item_id = ?',
-      [itemId],
+      'SELECT rule_id, rule_version FROM decision_results WHERE item_id = ? AND input_signature = ?',
+      [itemId, signature],
     );
     const map = new Map<string, number>();
     for (const r of rows) {
@@ -732,8 +750,8 @@ export class WorkbenchDB {
       const id = uid('res');
       this.exec(
         `INSERT OR REPLACE INTO decision_results
-         (id, workspace_id, item_id, rule_id, rule_version, question_type, noul_prob, choice_value, score_value, normalized_score, confidence, probabilities_json, legend_json, verdict_label, model, input_tokens, is_trial, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, workspace_id, item_id, rule_id, rule_version, question_type, noul_prob, choice_value, score_value, normalized_score, confidence, probabilities_json, legend_json, verdict_label, model, input_tokens, is_trial, created_at, input_signature)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           res.workspaceId,
@@ -753,6 +771,7 @@ export class WorkbenchDB {
           res.inputTokens,
           res.isTrial ? 1 : 0,
           now,
+          res.inputSignature ?? '',
         ],
       );
     }
@@ -761,7 +780,9 @@ export class WorkbenchDB {
 
   listDecisionResults(workspaceId: string): DecisionResult[] {
     const rows = this.queryAll<Record<string, unknown>>(
-      'SELECT * FROM decision_results WHERE workspace_id = ? ORDER BY created_at DESC',
+      `SELECT d.* FROM decision_results d JOIN decision_rules r
+       ON d.rule_id = r.id AND d.rule_version = r.version
+       WHERE d.workspace_id = ? ORDER BY d.created_at DESC`,
       [workspaceId],
     );
     return rows.map((r) => ({
@@ -790,9 +811,9 @@ export class WorkbenchDB {
     const now = new Date().toISOString();
     const id = uid('rev');
     this.exec(
-      `INSERT OR REPLACE INTO human_reviews (id, workspace_id, item_id, rule_id, override_verdict, status, note, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, input.workspaceId, input.itemId, input.ruleId, input.overrideVerdict, input.status, input.note, now],
+      `INSERT OR REPLACE INTO human_reviews (id, workspace_id, item_id, rule_id, override_verdict, status, note, updated_at, result_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT id FROM decision_results WHERE item_id = ? AND rule_id = ?))`,
+      [id, input.workspaceId, input.itemId, input.ruleId, input.overrideVerdict, input.status, input.note, now, input.itemId, input.ruleId],
     );
     this.saveSync();
     return { ...input, id, updatedAt: now };
@@ -800,7 +821,9 @@ export class WorkbenchDB {
 
   listHumanReviews(workspaceId: string): HumanReview[] {
     const rows = this.queryAll<Record<string, unknown>>(
-      'SELECT * FROM human_reviews WHERE workspace_id = ? ORDER BY updated_at DESC',
+      `SELECT h.* FROM human_reviews h JOIN decision_results d ON h.result_id = d.id
+       JOIN decision_rules r ON d.rule_id = r.id AND d.rule_version = r.version
+       WHERE h.workspace_id = ? ORDER BY h.updated_at DESC`,
       [workspaceId],
     );
     return rows.map((r) => ({
@@ -813,6 +836,29 @@ export class WorkbenchDB {
       note: String(r.note ?? ''),
       updatedAt: String(r.updated_at),
     }));
+  }
+
+  saveQuick(record: QuickRecord): void {
+    const { image, ...snapshot } = record;
+    this.exec(`INSERT INTO quick_history (id, snapshot, image, created_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET snapshot = excluded.snapshot`,
+      [record.id, JSON.stringify(snapshot), image ?? null, record.createdAt]);
+    this.saveSync();
+  }
+
+  listQuick(): QuickRecord[] {
+    return this.queryAll<{ snapshot: string }>('SELECT snapshot FROM quick_history ORDER BY created_at DESC')
+      .map(row => JSON.parse(row.snapshot));
+  }
+
+  getQuick(id: string): QuickRecord | undefined {
+    const row = this.queryOne<{ snapshot: string; image: string }>('SELECT snapshot, image FROM quick_history WHERE id = ?', [id]);
+    return row && { ...JSON.parse(row.snapshot), image: row.image ?? undefined };
+  }
+
+  deleteQuick(id: string): void {
+    this.exec('DELETE FROM quick_history WHERE id = ?', [id]);
+    this.saveSync();
   }
 
   listSchemes(): ProcessingScheme[] {
@@ -829,11 +875,11 @@ export class WorkbenchDB {
     }));
   }
 
-  saveScheme(input: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>): ProcessingScheme {
+  saveScheme(input: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, previous?: ProcessingScheme): ProcessingScheme {
     const now = new Date().toISOString();
-    const id = uid('sch');
+    const id = previous?.id ?? uid('sch');
     this.exec(
-      `INSERT INTO schemes (id, name, description, category, selected_fields_json, rules_json, created_at, updated_at)
+      `INSERT OR REPLACE INTO schemes (id, name, description, category, selected_fields_json, rules_json, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
@@ -842,12 +888,12 @@ export class WorkbenchDB {
         input.category || '通用',
         JSON.stringify(input.selectedFields ?? []),
         JSON.stringify(input.rules ?? []),
-        now,
+        previous?.createdAt ?? now,
         now,
       ],
     );
     this.saveSync();
-    return { ...input, id, createdAt: now, updatedAt: now };
+    return { ...input, id, createdAt: previous?.createdAt ?? now, updatedAt: now };
   }
 
   deleteScheme(schemeId: string): void {

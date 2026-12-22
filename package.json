@@ -1,8 +1,8 @@
 {
-  "name": "materialdesk",
+  "name": "decision-desk",
   "version": "0.1.0",
   "private": true,
-  "description": "Local-first AI material processing workbench powered by Gemini Decision 2",
+  "description": "Local-first AI decision workbench powered by Gemini Decision 2",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"
@@ -11,7 +11,7 @@
     "dev": "concurrently \"npm:dev:server\" \"npm:dev:web\"",
     "dev:server": "tsx watch server/index.ts",
     "dev:web": "vite",
-    "build": "vite build && tsc -p tsconfig.server.json",
+    "build": "vite build && tsc -p tsconfig.server.json && node -e \"require('node:fs').copyFileSync('server/DesktopCapture.cs','dist-server/server/DesktopCapture.cs')\"",
     "start": "node dist-server/server/index.js",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
     "verify:synthetic": "tsx scripts/verify-synthetic.ts",

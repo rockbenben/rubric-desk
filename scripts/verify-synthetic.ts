@@ -1,3 +1,7 @@
+import { once } from 'node:events';
+import { parseCapture } from '../shared/capture.js';
+import { createApp } from '../server/index.js';
+import { presets, type QuickRecord } from '../shared/quick.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,7 +27,7 @@ import { findWebToolsProvider, WEB_TOOLS_PROVIDERS } from '../shared/webToolsPro
 import { exportAsCsv, exportAsJson, exportAsMarkdown, exportAsXlsx } from '../server/exporters/index.js';
 
 async function main() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'materialdesk-verify-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'decision-desk-verify-'));
   const dbPath = path.join(tmpDir, 'verify.sqlite');
   const db = new WorkbenchDB(dbPath);
   await db.init();
@@ -183,6 +187,15 @@ async function main() {
   assert.equal(runner.getSnapshot().skipped, 5);
   assert.equal(runner.getSnapshot().done, 0);
 
+  db.updateWorkspace(ws.id, { cloudConfig: { ...ws.cloudConfig, maxTextChars: 1200 } });
+  assert.equal(runner.startBatch(ws.id, 'incremental'), true);
+  await runner.waitForIdle();
+  assert.equal(runner.getSnapshot().done, 5);
+  db.saveHumanReview({
+    workspaceId: ws.id, itemId: items[0].id, ruleId: createdRules[0].id,
+    overrideVerdict: '旧结论', status: 'overridden', note: '',
+  });
+  assert.equal(db.listHumanReviews(ws.id).length, 1);
   const updatedRule = db.updateRule(createdRules[0].id, {
     examples: [
       ...createdRules[0].examples,
@@ -190,11 +203,13 @@ async function main() {
     ],
   });
   assert.equal(updatedRule?.version, 2);
+  assert.equal(db.listHumanReviews(ws.id).length, 0);
   assert.equal(runner.startBatch(ws.id, 'incremental'), true);
   await runner.waitForIdle();
   assert.equal(runner.getSnapshot().done, 5);
   assert.equal(runner.getSnapshot().skipped, 0);
 
+  assert.equal(db.listHumanReviews(ws.id).length, 0);
   db.updateItemStatus(items[4].id, 'failed', 'simulated transient error');
   assert.equal(runner.startBatch(ws.id, 'retry_failed'), true);
   await runner.waitForIdle();
@@ -519,9 +534,77 @@ async function main() {
   assert.equal(tickets.totalItems, 6);
   assert.equal(tickets.items[5].fields['工单号'], 'TK-306');
 
+  console.log('15. Checking quick decisions, history, template updates and batch isolation...');
+  const { app, db: local } = await createApp(path.join(tmpDir, 'daily.sqlite'));
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const call = (route: string, body?: unknown, method = body ? 'POST' : 'GET') =>
+      fetch(`http://127.0.0.1:${address.port}/api/${route}`, {
+        method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+    const batch = local.listWorkspaces()[0];
+    const template = presets.find(p => p.id === 'ticket')!;
+    const image = 'data:image/png;base64,' + tinyPngBase64;
+    const input = { template, mode: 'mock', text: '工单 13812345678', image };
+    assert.equal((await call('quick', { ...input, image: undefined, text: ' ' })).status, 400);
+    assert.equal((await call('quick', { ...input, mode: 'gemini' })).status, 400);
+    assert.equal((await call('quick', { ...input, image: 'data:text/plain;base64,QQ==' })).status, 400);
+    const result = await call('quick', input);
+    assert.equal(result.status, 201);
+    const record = await result.json() as QuickRecord;
+    assert.deepEqual(record.results.map(r => r.questionType), ['noul', 'choice', 'score']);
+    assert.equal(record.text, input.text);
+    assert.equal(local.listQuick().length, 1);
+    assert.equal(local.listQuick()[0].image, undefined);
+    assert.equal(local.getQuick(record.id)?.image, image);
+    assert.deepEqual(local.listWorkspaces(), [batch]);
+    assert.equal(local.listRules(batch.id).length, 0);
+    const ruleId = record.results[1].ruleId;
+    const route = 'quick/' + record.id;
+    assert.equal((await call(route, { ruleId, verdict: '咨询' }, 'PATCH')).status, 200);
+    assert.equal(local.getQuick(record.id)?.reviews[ruleId], '咨询');
+    assert.equal(local.getQuick(record.id)?.image, image);
+    const saved = await (await call('schemes', template)).json() as { id: string };
+    await call('schemes', { ...template, name: '我的工单', editId: saved.id });
+    assert.deepEqual(local.listSchemes().map(s => s.name), ['我的工单']);
+    assert.equal(local.getQuick(record.id)?.template.name, '工单分诊');
+    assert.equal((await call(route, undefined, 'DELETE')).status, 200);
+    assert.equal(local.listQuick().length, 0);
+
+    for (let i = 0; i < 2; i++) {
+      const applied = await call('workspaces/' + batch.id + '/apply-scheme', template);
+      assert.equal(applied.status, 201);
+    }
+    assert.equal(new Set(local.listRules(batch.id).map(rule => rule.key)).size, 6);
+    local.insertMaterialItems(batch.id, 'sample', tickets.items);
+    const subset = await call('workspaces/' + batch.id + '/export?format=json&itemIds=');
+    assert.equal(((await subset.json()) as { count: number }).count, 0);
+    assert.equal(local.listMaterialItems(batch.id).length, 6);
+
+    console.log('16. Checking desktop input and rejecting unauthorized shortcut sessions...');
+    const selected = '测试选区📝\n第二行';
+    assert.deepEqual(parseCapture('text:' + Buffer.from(selected).toString('base64')), { text: selected });
+    assert.deepEqual(parseCapture('image:' + tinyPngBase64), { text: '', image });
+    assert.throws(() => parseCapture('empty'), /未读到选中文字/);
+    assert.throws(() => parseCapture('large'), /缩小范围/);
+    assert.throws(() => parseCapture('unknown'), /获取失败/);
+    assert.equal((await call('desktop/shortcuts', {})).status, 403);
+    const denied = await fetch(`http://127.0.0.1:${address.port}/api/desktop/shortcuts`, {
+      method: 'POST',
+      headers: { Origin: 'https://example.invalid', 'X-Decision-Desk': 'shortcuts', 'Sec-Fetch-Site': 'cross-site' },
+    });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.get('access-control-allow-origin'), null);
+  } finally {
+    server.close();
+    local.flush();
+  }
   db.flush();
   fs.rmSync(tmpDir, { recursive: true, force: true });
-  console.log('ALL SYNTHETIC ACCEPTANCE CHECKS (ITERATION 6) PASSED!');
+  console.log('ALL SYNTHETIC ACCEPTANCE CHECKS PASSED!');
 }
 
 main().catch((err) => {

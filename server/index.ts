@@ -1,3 +1,5 @@
+import { desktopSession } from './desktop.js';
+import { quickRouter } from './quick.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
@@ -30,8 +32,11 @@ export async function createApp(dbPath?: string) {
   const runner = new BatchRunner(db);
 
   const app = express();
+  app.post('/api/desktop/shortcuts', desktopSession);
   app.use(cors());
   app.use(express.json({ limit: '25mb' }));
+
+  app.use('/api/quick', quickRouter(db));
 
   // Ensure at least one starter workspace exists
   if (db.listWorkspaces().length === 0) {
@@ -40,7 +45,7 @@ export async function createApp(dbPath?: string) {
 
   // --- Health & Settings ---
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, engine: 'materialdesk', defaultModel: 'gemini-decision-2' });
+    res.json({ ok: true, engine: 'decision-desk', defaultModel: 'gemini-decision-2' });
   });
 
   const maskKey = (k?: string) => (k && k.trim() ? `${k.slice(0, 6)}...${k.slice(-4)}` : '');
@@ -400,9 +405,12 @@ export async function createApp(dbPath?: string) {
     const minConfidence = Number(req.body?.minConfidence ?? db.getSettings().lowConfidenceThreshold ?? 0.75);
     const results = db.listDecisionResults(ws.id);
     const existingReviews = new Set(db.listHumanReviews(ws.id).map((r) => `${r.itemId}:${r.ruleId}`));
+    const scope = Array.isArray(req.body.itemIds) ? new Set(req.body.itemIds) : null;
+    const versions = new Map(db.listRules(ws.id).map(rule => [rule.id, rule.version]));
     let approvedCount = 0;
     for (const r of results) {
       const key = `${r.itemId}:${r.ruleId}`;
+      if ((scope && !scope.has(r.itemId)) || versions.get(r.ruleId) !== r.ruleVersion) continue;
       if (!existingReviews.has(key) && r.confidence >= minConfidence) {
         db.saveHumanReview({
           workspaceId: ws.id,
@@ -532,7 +540,7 @@ export async function createApp(dbPath?: string) {
     if (!ws) return res.status(404).json({ error: '工作区不存在' });
     const format = String(req.query.format || 'csv').toLowerCase();
     const itemIdsParam = String(req.query.itemIds || '').trim();
-    const filterIds = itemIdsParam
+    const filterIds = req.query.itemIds !== undefined
       ? new Set(itemIdsParam.split(',').map((s) => s.trim()).filter(Boolean))
       : null;
 
@@ -545,7 +553,7 @@ export async function createApp(dbPath?: string) {
       results: db.listDecisionResults(ws.id).filter((r) => allowedIds.has(r.itemId)),
       reviews: db.listHumanReviews(ws.id).filter((r) => allowedIds.has(r.itemId)),
     };
-    const safeName = ws.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'materialdesk';
+    const safeName = ws.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'decision-desk';
 
     if (format === 'xlsx' || format === 'excel') {
       res.setHeader(
@@ -576,13 +584,15 @@ export async function createApp(dbPath?: string) {
   });
 
   app.post('/api/schemes', (req, res) => {
+    const previous = req.body?.editId ? db.listSchemes().find(s => s.id === req.body.editId) : undefined;
+    if (req.body?.editId && !previous) return res.status(404).json({ error: '模板已删除' });
     const scheme = db.saveScheme({
       name: String(req.body?.name || '未命名方案'),
       description: String(req.body?.description || ''),
       category: String(req.body?.category || '通用'),
       selectedFields: Array.isArray(req.body?.selectedFields) ? req.body.selectedFields : [],
       rules: Array.isArray(req.body?.rules) ? req.body.rules : [],
-    });
+    }, previous);
     res.status(201).json(scheme);
   });
 
@@ -611,7 +621,7 @@ if (isDirectRun) {
   const PORT = Number(process.env.PORT || 3052);
   createApp().then(({ app }) => {
     app.listen(PORT, '127.0.0.1', () => {
-      console.log(`MaterialDesk server listening on 127.0.0.1:${PORT}`);
+      console.log(`DecisionDesk server listening on 127.0.0.1:${PORT}`);
     });
   });
 }
