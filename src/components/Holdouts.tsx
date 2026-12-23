@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ExampleEffects, type RemoveNegative, type UndoExamples } from './ExampleEffects';
 import { BulkExamples } from './BulkExamples';
-import { Plus, Trash2, X } from 'lucide-react';
+import { Plus, Trash2, Trophy, X } from 'lucide-react';
 import { shuffleMaterials, splitCount } from '../../shared/backtest';
 import type { HoldoutInfo, HoldoutRun, TestPlan, TestResult } from '../../shared/backtest';
 import type { ProcessingScheme } from '../../shared/types';
@@ -125,10 +125,11 @@ export function Holdouts({ template: initial, reload, close }: {
     api.holdouts(initial.id).then(list => {
       if (!live) return;
       setSets(list);
-      setId(list.find(s => s.templateId === initial.id)?.id ?? '');
+      const origin = initial.rules.find(r => r.templateSource)?.templateSource?.id;
+      setId(list.find(s => s.templateId === initial.id)?.id ?? list.find(s => s.templateId === origin)?.id ?? '');
     }).catch(problem);
     return () => { live = false; controller.current?.abort(); };
-  }, [initial.id]);
+  }, [initial]);
 
   useEffect(() => {
     if (id === undefined) return;
@@ -157,11 +158,22 @@ export function Holdouts({ template: initial, reload, close }: {
   };
 
   const remove = async () => {
-    if (!id || !confirm('删除这套测试题、独立保存的材料和所有历次成绩？原判断记录不受影响。')) return;
+    if (!id || !confirm('删除这套测试题、独立保存的材料、历次成绩和相关最佳版本？原判断记录不受影响。')) return;
     setPending(true);
     try {
       await api.deleteHoldout(template.id, id);
       setSets(sets.filter(s => s.id !== id)); setId(''); setMessage('已删除测试集。');
+    } catch (e) { problem(e); } finally { setPending(false); }
+  };
+
+  const restore = async (revert: boolean) => {
+    if (pending || !id || !plan?.best) return;
+    setPending(true); setMessage(''); setError('');
+    try {
+      const updated = await api.restoreBest(template.id, id, plan.revision, revert);
+      setPlan(undefined); setTemplate(updated);
+      setMessage((revert ? '已撤销恢复。' : '已恢复最佳版本。') + '历史成绩保留，可再次回测当前模板。');
+      await reload();
     } catch (e) { problem(e); } finally { setPending(false); }
   };
 
@@ -198,7 +210,7 @@ export function Holdouts({ template: initial, reload, close }: {
           setMessage('已撤销 ' + event.report.rollback.removed + ' 条负面示例，完成整套回测。');
           void reload().catch(problem);
         } else if ('report' in event) {
-          setPlan({ ...plan, revision: event.revision, runs: [event.report, ...(plan.runs ?? [])] });
+          setPlan({ ...plan, best: event.best, revision: event.revision, runs: [event.report, ...(plan.runs ?? [])] });
           setMessage('整套回测完成，已保存成绩。');
         }
       }, undefined, batch ? { batchId: batch.id, digest: batch.digest } : undefined);
@@ -266,6 +278,18 @@ export function Holdouts({ template: initial, reload, close }: {
           }}>批量加入个人示例</button>
           <small>自动排除所有测试集材料和已有示例</small>
         </div>}
+        {plan.best ? <section className="best-version">
+          <div className="desk-line">
+            <strong><Trophy size={16}/> 最佳版本 · {percent(plan.best.correct, plan.samples.length)}%
+              （{plan.best.correct}/{plan.samples.length}）</strong>
+            {!plan.best.current ? <button className="btn btn-primary" disabled={pending}
+              onClick={() => restore(false)}>恢复最佳版本</button> :
+              plan.best.canUndo ? <button className="btn" disabled={pending}
+                onClick={() => restore(true)}>撤销恢复</button> : <small>当前已是最佳版本</small>}
+          </div>
+          <small>{plan.best.stage} · {date(plan.best.at)} · 版本 {plan.best.version} · {plan.best.examples} 条个人示例</small>
+          {!plan.best.current && <small>恢复会替换当前问题、判断标准和示例，保留模板名称及字段设置。可撤销恢复。</small>}
+        </section> : runs.length > 0 && <p className="skip-info">当前模板还没有可恢复的快照，下次完整回测后将自动保存。</p>}
         {plan.blocked && <p role="alert">{plan.blocked}</p>}
         <Trend plan={plan} runs={runs} pending={pending} undo={undo} removeNegative={run}/>
         <small>只对比这套题在相同引擎、模型下的完整成绩。每轮每题判断一次，测试题的人工答案不发送。</small>

@@ -1,5 +1,5 @@
 import type { FrozenCase } from './engine/holdout.js';
-import type { HoldoutInfo, HoldoutRun, TestSummary } from '../shared/backtest.js';
+import type { RankingMistake, VersionRanking, BestScore, HoldoutInfo, HoldoutRun, TestPlan, TestSummary } from '../shared/backtest.js';
 import type { QuickRecord } from '../shared/quick.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,6 +14,9 @@ import type {
   HumanReview,
   MaterialItem,
   ProcessingScheme,
+  SchemeVersion,
+  VersionDetail,
+  VersionScore,
   RawSourceRecord,
   WorkspaceSummary,
 } from '../shared/types.js';
@@ -75,6 +78,9 @@ export class WorkbenchDB {
       this.db = new SQL.Database();
     }
     this.migrate();
+    for (const scheme of this.listSchemes()) {
+      if (!this.versionHead(scheme.id)) this.addVersion(scheme, '升级时的模板');
+    }
     this.saveSync();
   }
 
@@ -197,6 +203,24 @@ export class WorkbenchDB {
 
       CREATE TABLE IF NOT EXISTS holdouts (
         id TEXT PRIMARY KEY, info TEXT NOT NULL, cases_json TEXT NOT NULL, guards TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS scheme_versions (
+        scheme_id TEXT NOT NULL, number INTEGER NOT NULL, at TEXT NOT NULL, reason TEXT NOT NULL,
+        examples INTEGER NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(scheme_id, number)
+      );
+      CREATE TABLE IF NOT EXISTS version_rankings (
+        scheme_id TEXT NOT NULL, set_id TEXT NOT NULL, mode TEXT NOT NULL, model TEXT NOT NULL,
+        ranking TEXT NOT NULL, PRIMARY KEY(scheme_id, set_id, mode, model)
+      );
+      CREATE TABLE IF NOT EXISTS version_scores (
+        scheme_id TEXT NOT NULL, number INTEGER NOT NULL, set_id TEXT NOT NULL, mode TEXT NOT NULL,
+        model TEXT NOT NULL, at TEXT NOT NULL, correct INTEGER NOT NULL, size INTEGER NOT NULL,
+        PRIMARY KEY(scheme_id, number, set_id, mode, model)
+      );
+      CREATE TABLE IF NOT EXISTS holdout_best (
+        set_id TEXT NOT NULL, template_id TEXT NOT NULL, mode TEXT NOT NULL, model TEXT NOT NULL,
+        correct INTEGER NOT NULL, score TEXT NOT NULL, rules TEXT NOT NULL, backup TEXT, restored_at TEXT,
+        PRIMARY KEY (set_id, template_id, mode, model)
       );
       CREATE TABLE IF NOT EXISTS holdout_runs (
         set_id TEXT NOT NULL, report TEXT NOT NULL
@@ -900,14 +924,54 @@ export class WorkbenchDB {
     }));
   }
 
-  saveScheme(input: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, previous?: ProcessingScheme): ProcessingScheme {
-    const saved = this.writeScheme(input, previous);
+  versionHead(id: string): number {
+    return this.queryOne<{ number: number }>(
+      'SELECT number FROM scheme_versions WHERE scheme_id=? ORDER BY number DESC LIMIT 1', [id])?.number ?? 0;
+  }
+
+  listVersions(id: string) {
+    return this.queryAll<SchemeVersion>(
+      'SELECT number, at, reason, examples FROM scheme_versions WHERE scheme_id=? ORDER BY number DESC', [id]);
+  }
+
+  versionSnapshot(id: string, number: number): ProcessingScheme | undefined {
+    const row = this.queryOne<{ snapshot: string }>(
+      'SELECT snapshot FROM scheme_versions WHERE scheme_id=? AND number=?', [id, number]);
+    return row ? JSON.parse(row.snapshot) : undefined;
+  }
+
+  versionDetail(id: string, number: number): VersionDetail | undefined {
+    const template = this.versionSnapshot(id, number);
+    if (!template) return;
+    const sets = new Map(this.listHoldouts().map(set => [set.id, set.name]));
+    const scores = this.queryAll<Omit<VersionScore, 'setName'>>(
+      'SELECT set_id AS setId, mode, model, at, correct, size FROM version_scores WHERE scheme_id=? AND number=? ORDER BY at DESC',
+      [id, number]);
+    return { template, scores: scores.map(r => ({ ...r, setName: sets.get(r.setId) ?? r.setId })) };
+  }
+
+  private addVersion(template: ProcessingScheme, reason: string) {
+    const count = template.rules.reduce((n, r) => n + (r.examples?.length ?? 0), 0);
+    this.exec('INSERT INTO scheme_versions (scheme_id, number, at, reason, examples, snapshot) VALUES (?, ?, ?, ?, ?, ?)',
+      [template.id, this.versionHead(template.id) + 1, template.updatedAt, reason, count, JSON.stringify(template)]);
+  }
+
+  saveScheme(input: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, previous?: ProcessingScheme, reason?: string): ProcessingScheme {
+    this.db.run('BEGIN');
+    let saved: ProcessingScheme;
+    try {
+      saved = this.writeScheme(input, previous, reason);
+      this.db.run('COMMIT');
+    } catch (e) {
+      this.db.run('ROLLBACK');
+      throw e;
+    }
     this.saveSync();
     return saved;
   }
 
-  private writeScheme(input: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, previous?: ProcessingScheme): ProcessingScheme {
-    const now = new Date().toISOString();
+  private writeScheme(input: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, previous?: ProcessingScheme, reason?: string): ProcessingScheme {
+    const now = new Date(Math.max(Date.now(), (Date.parse(previous?.updatedAt ?? '') || 0) + 1)).toISOString();
     const id = previous?.id ?? uid('sch');
     this.exec(
       `INSERT OR REPLACE INTO schemes (id, name, description, category, selected_fields_json, rules_json, created_at, updated_at)
@@ -923,15 +987,30 @@ export class WorkbenchDB {
         now,
       ],
     );
-    return { ...input, id, createdAt: previous?.createdAt ?? now, updatedAt: now };
+    const saved = { ...input, id, createdAt: previous?.createdAt ?? now, updatedAt: now };
+    if (!reason && previous) {
+      const examples = (s: ProcessingScheme) => s.rules.flatMap(r => r.examples ?? []);
+      const old = examples(previous);
+      const next = examples(saved);
+      if (next.length > old.length) reason = '加入示例';
+      else if (next.length < old.length) reason = '移除示例';
+      else if (JSON.stringify(old) !== JSON.stringify(next)) reason = '修改示例';
+    }
+    this.addVersion(saved, reason ?? (previous ? '编辑模板' : '新建模板'));
+    return saved;
   }
 
   saveComparedScheme(input: ProcessingScheme, previous: ProcessingScheme | undefined, setId: string,
-    change: { before: HoldoutRun; after: HoldoutRun } | { undo: HoldoutRun; replacement: HoldoutRun; rollback?: HoldoutRun }) {
+    change: { before: HoldoutRun; after: HoldoutRun; baselineRules: ProcessingScheme['rules'] } | { undo: HoldoutRun; replacement: HoldoutRun; rollback?: HoldoutRun }) {
     this.db.run('BEGIN');
     let saved: ProcessingScheme;
     try {
-      saved = this.writeScheme(input, previous);
+      // A preset's first batch creates a personal copy. Keep its pre-batch state too.
+      if (!previous && 'before' in change) {
+        previous = this.writeScheme({ ...input, rules: change.baselineRules }, undefined, '内置模板副本');
+      }
+      saved = this.writeScheme(input, previous, 'undo' in change ?
+        (change.rollback ? '批量撤销负面示例' : '撤销示例') : '批量加入示例');
       if ('undo' in change) {
         const original = change.undo;
         const updated = change.replacement;
@@ -939,13 +1018,12 @@ export class WorkbenchDB {
           [JSON.stringify(updated), setId, JSON.stringify(original)]);
         if (this.db.getRowsModified() !== 1) throw new Error('回测记录已变化。');
         if (change.rollback) {
-          this.exec('INSERT INTO holdout_runs (set_id, report) VALUES (?, ?)', [setId, JSON.stringify(change.rollback)]);
+          this.appendRun(setId, change.rollback, saved);
         }
       } else {
         change.after.batch!.templateId = saved.id;
-        for (const run of [change.before, change.after]) {
-          this.exec('INSERT INTO holdout_runs (set_id, report) VALUES (?, ?)', [setId, JSON.stringify(run)]);
-        }
+        this.appendRun(setId, change.before, previous!);
+        this.appendRun(setId, change.after, saved);
       }
       this.db.run('COMMIT');
     } catch (e) {
@@ -983,12 +1061,119 @@ export class WorkbenchDB {
       .map(row => JSON.parse(row.report));
   }
 
-  recordHoldout(id: string, report: HoldoutRun): void {
-    this.exec('INSERT INTO holdout_runs (set_id, report) VALUES (?, ?)', [id, JSON.stringify(report)]);
+  private appendRun(id: string, run: HoldoutRun, template: ProcessingScheme) {
+    this.exec('INSERT INTO holdout_runs (set_id, report) VALUES (?, ?)', [id, JSON.stringify(run)]);
+    const version = this.queryOne<{ number: number }>(
+      'SELECT number FROM scheme_versions WHERE scheme_id=? AND at=? ORDER BY number DESC LIMIT 1',
+      [template.id, template.updatedAt]);
+    this.writeScore(id, run, template, version?.number);
+  }
+
+  private writeScore(id: string, run: HoldoutRun, template: ProcessingScheme, number?: number) {
+    if (number) {
+      this.exec(`INSERT OR REPLACE INTO version_scores (scheme_id, number, set_id, mode, model, at, correct, size)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [template.id, number, id, run.mode, run.model,
+        run.at, run.correct, Object.keys(run.predictions).length]);
+    }
+    const score: BestScore = {
+      version: run.version, at: run.at, correct: run.correct, examples: run.examples,
+      stage: run.baselineFor ? '加入前' : run.batch ? '加入后' : run.rollback ? '撤销后' : '独立回测',
+    };
+    // All runs for one immutable set have the same denominator. Keep the first winner on ties.
+    this.exec(`INSERT INTO holdout_best (set_id, template_id, mode, model, correct, score, rules)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(set_id, template_id, mode, model) DO UPDATE SET
+        correct = excluded.correct, score = excluded.score, rules = excluded.rules
+      WHERE excluded.correct > holdout_best.correct`,
+      [id, template.id, run.mode, run.model, run.correct, JSON.stringify(score), JSON.stringify(template.rules)]);
+  }
+
+  lastRanking(id: string, setId: string, mode: string, model: string): VersionRanking | undefined {
+    const row = this.queryOne<{ ranking: string }>(
+      'SELECT ranking FROM version_rankings WHERE scheme_id=? AND set_id=? AND mode=? AND model=?', [id, setId, mode, model]);
+    return row ? JSON.parse(row.ranking) : undefined;
+  }
+
+  saveRanking(setId: string, entries: Array<{
+    number: number; template: ProcessingScheme; runs: Array<{ set: HoldoutInfo; run: HoldoutRun }>;
+  }>, mistakes: RankingMistake[], optimizedFrom?: number) {
+    const { template, runs } = entries[0];
+    const { mode, model } = runs[0].run;
+    const rows = entries.map(({ number, runs }) => {
+      const bySet = Object.fromEntries(runs.map(({ set, run }) => [set.id, run.correct]));
+      const rates = runs.map(({ set, run }) => run.correct / set.size);
+      const minimum = Math.min(...rates);
+      const spread = Number((Math.max(...rates) - minimum).toFixed(12));
+      const correct = runs.reduce((sum, { run }) => sum + run.correct, 0);
+      return { number, correct, rank: 0, bySet, minimum, spread };
+    }).sort((a, b) => b.correct - a.correct || a.spread - b.spread || a.number - b.number);
+    rows.forEach((row, i) => {
+      row.rank = i && row.correct === rows[i - 1].correct ? rows[i - 1].rank : i + 1;
+    });
+    const ranking: VersionRanking = { at: new Date().toISOString(), rows, mistakes, optimizedFrom };
+    this.db.run('BEGIN');
+    try {
+      for (const entry of entries) {
+        for (const { set, run } of entry.runs) this.writeScore(set.id, run, entry.template, entry.number);
+      }
+      this.exec('INSERT OR REPLACE INTO version_rankings (scheme_id, set_id, mode, model, ranking) VALUES (?, ?, ?, ?, ?)',
+        [template.id, setId, mode, model, JSON.stringify(ranking)]);
+      this.db.run('COMMIT');
+    } catch (e) {
+      this.db.run('ROLLBACK');
+      throw e;
+    }
+    this.saveSync();
+    return ranking;
+  }
+
+  recordHoldout(id: string, report: HoldoutRun, template: ProcessingScheme): void {
+    this.db.run('BEGIN');
+    try {
+      this.appendRun(id, report, template);
+      this.db.run('COMMIT');
+    } catch (e) {
+      this.db.run('ROLLBACK');
+      throw e;
+    }
     this.saveSync();
   }
 
+  bestVersion(setId: string, template: ProcessingScheme, engine: Pick<TestPlan, 'mode' | 'model'>) {
+    const row = this.queryOne<{ score: string; rules: string; backup: string | null; restored_at: string | null }>(
+      'SELECT score, rules, backup, restored_at FROM holdout_best WHERE set_id=? AND template_id=? AND mode=? AND model=?',
+      [setId, template.id, engine.mode, engine.model]);
+    if (!row) return;
+    const current = row.rules === JSON.stringify(template.rules);
+    const canUndo = current && !!row.backup && row.restored_at === template.updatedAt;
+    return {
+      info: { ...JSON.parse(row.score) as BestScore, current, canUndo },
+      rules: JSON.parse(row.rules) as ProcessingScheme['rules'],
+      backup: canUndo ? JSON.parse(row.backup!) as ProcessingScheme['rules'] : undefined,
+    };
+  }
+
+  restoreRules(setId: string, template: ProcessingScheme, plan: TestPlan, rules: ProcessingScheme['rules'], undo: boolean) {
+    this.db.run('BEGIN');
+    let saved: ProcessingScheme;
+    try {
+      saved = this.writeScheme({ ...template, rules }, template, undo ? '撤销恢复' : '恢复最佳版本');
+      this.exec('UPDATE holdout_best SET backup=?, restored_at=? WHERE set_id=? AND template_id=? AND mode=? AND model=?',
+        [undo ? null : JSON.stringify(template.rules), undo ? null : saved.updatedAt, setId, template.id, plan.mode, plan.model]);
+      if (this.db.getRowsModified() !== 1) throw new Error('最佳版本已变化。');
+      this.db.run('COMMIT');
+    } catch (e) {
+      this.db.run('ROLLBACK');
+      throw e;
+    }
+    this.saveSync();
+    return saved;
+  }
+
   deleteHoldout(id: string): void {
+    this.exec("DELETE FROM version_rankings WHERE instr(',' || set_id || ',', ',' || ? || ',') > 0", [id]);
+    this.exec('DELETE FROM version_scores WHERE set_id=?', [id]);
+    this.exec('DELETE FROM holdout_best WHERE set_id = ?', [id]);
     this.exec('DELETE FROM holdout_runs WHERE set_id = ?', [id]);
     this.exec('DELETE FROM holdouts WHERE id = ?', [id]);
     this.saveSync();
@@ -1006,6 +1191,10 @@ export class WorkbenchDB {
 
   deleteScheme(schemeId: string): void {
     this.exec('DELETE FROM app_settings WHERE k = ?', ['backtest:' + schemeId]);
+    this.exec('DELETE FROM version_rankings WHERE scheme_id=?', [schemeId]);
+    this.exec('DELETE FROM version_scores WHERE scheme_id=?', [schemeId]);
+    this.exec('DELETE FROM scheme_versions WHERE scheme_id=?', [schemeId]);
+    this.exec('DELETE FROM holdout_best WHERE template_id = ?', [schemeId]);
     this.exec('DELETE FROM schemes WHERE id = ?', [schemeId]);
     this.saveSync();
   }

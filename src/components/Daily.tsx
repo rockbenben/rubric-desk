@@ -6,6 +6,7 @@ import { presets, question, type QuickRecord, type Template } from '../../shared
 import { api } from '../api';
 import type { Capture } from '../../shared/capture';
 import { DesktopShortcuts } from './DesktopShortcuts';
+import { VersionHistory } from './VersionHistory';
 import { Holdouts } from './Holdouts';
 import { Backtest } from './Backtest';
 import { ReviewAnswer } from './ReviewAnswer';
@@ -44,6 +45,7 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('全部');
   const [stars, setStars] = useState<string[]>(() => JSON.parse(localStorage.getItem('desk-stars') || '[]'));
+  const [versions, setVersions] = useState<ProcessingScheme>();
   const [holdouts, setHoldouts] = useState<ProcessingScheme>();
   const [backtest, setBacktest] = useState<ProcessingScheme>();
   const [stats, setStats] = useState<TemplateStats>();
@@ -150,9 +152,9 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
     });
   };
   const receive = (capture: Capture) => {
-    if (busy || editor || holdouts || backtest || pending || document.querySelector('.modal-backdrop') || (!record && (text || image))) {
+    if (busy || editor || versions || holdouts || backtest || pending || document.querySelector('.modal-backdrop') || (!record && (text || image))) {
       setPending(capture);
-      if (!editor && !holdouts && !backtest) {
+      if (!editor && !versions && !holdouts && !backtest) {
         navigate('quick');
         window.scrollTo(0, 0);
       }
@@ -270,6 +272,7 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
               </> : <small>正在读取统计…</small>}
               <small>示例 {t.rules.reduce((n, rule) => n + rule.examples.length, 0)} 条</small>
               <div className="desk-line test-link">
+                {index < 0 && <button className="plain" onClick={() => setVersions(t)}>版本历史</button>}
                 <button className="plain" onClick={() => setHoldouts(t)}>独立测试集</button>
                 <button className="plain" onClick={() => setBacktest(t)}>模板回测</button>
               </div>
@@ -278,7 +281,7 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
               <button className="plain" onClick={() => setEditor({ value: t, id: index < 0 ? t.id : undefined })}>
                 <Pencil size={14}/>{index < 0 ? '编辑' : '复制编辑'}</button>
               {index < 0 && <button className="plain" aria-label={'删除' + t.name} onClick={async () => {
-                if (!confirm('删除模板「' + t.name + '」？已完成的判断和独立测试集会保留。')) return;
+                if (!confirm('删除模板「' + t.name + '」？版本历史和最佳版本也会删除。已完成的判断和独立测试集会保留。')) return;
                 try { await api.deleteScheme(t.id); await reload(); } catch (e) { showError(e); }
               }}><Trash2 size={15}/></button>}
               <button className="plain" onClick={() => useTemplate(t.id)}>使用<ArrowRight size={14}/></button>
@@ -309,6 +312,7 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
         </div>)}
       </section>
     </>}
+    {versions && <VersionHistory template={versions} reload={reload} close={() => setVersions(undefined)}/>}
     {holdouts && <Holdouts template={holdouts} reload={reload} close={() => setHoldouts(undefined)}/>}
     {backtest && <Backtest template={backtest} close={() => setBacktest(undefined)}/>}
     {editor && <TemplateEditor initial={editor.value} close={() => setEditor(undefined)} onSave={async value => {

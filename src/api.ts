@@ -1,4 +1,4 @@
-import type { HoldoutInfo, TestEvent, TestPlan } from '../shared/backtest';
+import type { CriteriaApproval, HoldoutInfo, RankingPlan, RankingEvent, TestEvent, TestPlan } from '../shared/backtest';
 import type { ExamplePool, TemplateStats } from '../shared/learning';
 import type { QuickInput, QuickRecord } from '../shared/quick';
 import type {
@@ -12,6 +12,8 @@ import type {
   MaterialItem,
   ParsePreviewResult,
   ProcessingScheme,
+  SchemeVersion,
+  VersionDetail,
   RawInputFile,
   RawSourceRecord,
   RecommendedAction,
@@ -29,6 +31,24 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error((data as { error?: string }).error || `请求失败 (${resp.status})`);
   }
   return data as T;
+}
+
+async function readEvents<T extends TestEvent | RankingEvent>(response: Response, emit: (event: T) => void) {
+  if (!response.ok || !response.body) throw new Error((await response.json()).error || '无法启动回测。');
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) throw new Error('连接已中断，请重新回测。');
+    const lines = (pending + value).split('\n');
+    pending = lines.pop()!;
+    for (const line of lines) {
+      const event: T = JSON.parse(line);
+      if ('error' in event) throw new Error(event.error);
+      emit(event);
+      if ('summary' in event || 'report' in event || 'ranking' in event) return;
+    }
+  }
 }
 
 export interface WorkspaceDetailResponse {
@@ -217,6 +237,10 @@ export const api = {
     request<{ template: ProcessingScheme; added: number }>(`/api/backtests/${id}/examples`, {
       method: 'POST', body: JSON.stringify({ revision, ids }),
     }),
+  restoreBest: (id: string, setId: string, revision: string, undo: boolean) =>
+    request<ProcessingScheme>(`/api/backtests/${id}/sets/${setId}/restore`, {
+      method: 'POST', body: JSON.stringify({ revision, undo }),
+    }),
   undoExamples: (id: string, setId: string, batchId: string, exampleId?: string) =>
     request<ProcessingScheme>(`/api/backtests/${id}/sets/${setId}/undo`, {
       method: 'POST', body: JSON.stringify({ batchId, exampleId }),
@@ -233,23 +257,24 @@ export const api = {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
       body: JSON.stringify({ ids, batch, removeNegative, setId: plan.holdout?.id, revision: plan.revision, confirmCloud: plan.mode === 'gemini' }),
     });
-    if (!response.ok || !response.body) throw new Error((await response.json()).error || '无法启动回测。');
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let pending = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) throw new Error('连接已中断，请重新回测。');
-      const lines = (pending + value).split('\n');
-      pending = lines.pop()!;
-      for (const line of lines) {
-        const event: TestEvent = JSON.parse(line);
-        if ('error' in event) throw new Error(event.error);
-        emit(event);
-        if ('summary' in event || 'report' in event) return;
-      }
-    }
+    await readEvents(response, emit);
+  },
+  rankingPlan: (id: string, ids: string[]) => request<RankingPlan>(`/api/backtests/${id}/sets/${ids.join(',')}/versions`),
+  rankVersions: async (id: string, plan: RankingPlan, numbers: number[], signal: AbortSignal,
+    emit: (event: RankingEvent) => void, approval?: CriteriaApproval) => {
+    const response = await fetch(`/api/backtests/${id}/sets/${plan.sets.map(s => s.id).join(',')}/versions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+      body: JSON.stringify({ numbers, approval, revision: plan.revision, confirmCloud: plan.mode === 'gemini' }),
+    });
+    await readEvents(response, emit);
   },
   templateStats: () => request<TemplateStats>('/api/template-stats'),
+  versions: (id: string) => request<SchemeVersion[]>(`/api/schemes/${id}/versions`),
+  versionDetail: (id: string, number: number) => request<VersionDetail>(`/api/schemes/${id}/versions/${number}`),
+  restoreVersion: (id: string, number: number, head: number) =>
+    request<ProcessingScheme>(`/api/schemes/${id}/versions/${number}/restore`, {
+      method: 'POST', body: JSON.stringify({ head }),
+    }),
   listSchemes: () => request<{ schemes: ProcessingScheme[] }>('/api/schemes'),
   saveScheme: (scheme: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, editId?: string) =>
     request<ProcessingScheme>('/api/schemes', {

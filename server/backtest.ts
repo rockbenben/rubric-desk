@@ -1,18 +1,21 @@
+import { applyCriteria } from './engine/criteriaSuggestions.js';
+import { rankingMistakes, rankingPlan } from './engine/versionRanking.js';
+import { resolveModelId } from './adapters/geminiDecision.js';
 import { analyzeExamples } from './engine/exampleEffects.js';
 import { batchDigest, examplePool, stageUndo } from './engine/bulkExamples.js';
 import { Router } from 'express';
-import { fixedPlan, freeze, holdoutRevision, report } from './engine/holdout.js';
+import { conflicts, matchCases, fixedPlan, freeze, holdoutRevision, report } from './engine/holdout.js';
 import { uid, type WorkbenchDB } from './db.js';
 import { presets } from '../shared/quick.js';
 import { answers, prediction } from '../shared/learning.js';
-import { summarize, type TestEvent, type TestPlan, type TestResult } from '../shared/backtest.js';
+import { summarize, type RankingEvent, type TestEvent, type TestPlan, type TestResult } from '../shared/backtest.js';
 import { createAdapter } from './engine/batchRunner.js';
 import { personal, prepareBacktest, redact, type Pair } from './engine/backtestPlan.js';
 import { compileQuestions, normalizeAnswer } from './engine/questionBuilder.js';
 import type { DecisionModelAdapter } from './adapters/base.js';
 import { DailyQuotaReachedError, QuotaRateLimiter } from './adapters/geminiDecision.js';
 
-function quotaLimiter(db: WorkbenchDB, plan: TestPlan) {
+function quotaLimiter(db: WorkbenchDB, plan: Pick<TestPlan, 'mode'>) {
   const settings = db.getSettings();
   const usage = db.getUsageTotals();
   return plan.mode === 'gemini' ? new QuotaRateLimiter({
@@ -21,7 +24,7 @@ function quotaLimiter(db: WorkbenchDB, plan: TestPlan) {
   }) : undefined;
 }
 
-export async function runPairs(db: WorkbenchDB, plan: TestPlan, pairs: Pair[], adapter: DecisionModelAdapter,
+export async function runPairs(db: WorkbenchDB, plan: Pick<TestPlan, 'mode' | 'model' | 'holdout'>, pairs: Pair[], adapter: DecisionModelAdapter,
   signal: AbortSignal, emit: (event: TestEvent) => void, limiter = quotaLimiter(db, plan)) {
   const results: TestResult[] = [];
   for (const { rule, input, sample } of pairs) {
@@ -86,7 +89,7 @@ export function backtestRouter(db: WorkbenchDB) {
     }
     const result = pool.stage(new Set(Array.isArray(req.body.ids) ? req.body.ids : []));
     if (!result) return res.status(400).json({ error: '请选择有效的非测试集材料。' });
-    return res.json({ template: db.saveScheme(result.after, result.previous), added: result.added });
+    return res.json({ template: db.saveScheme(result.after, result.previous, '批量加入示例'), added: result.added });
   });
   router.post('/:id/sets/:setId/undo', (req, res) => {
     if (running) return res.status(409).json({ error: '请等待回测结束。' });
@@ -96,6 +99,96 @@ export function backtestRouter(db: WorkbenchDB) {
     if (!staged) return res.status(409).json({ error: '本批示例已修改、删除或撤销。为保留你的编辑，未改动模板。' });
     return res.json(db.saveComparedScheme(staged.updated, template, setId, staged));
   });
+  router.post('/:id/sets/:setId/restore', (req, res) => {
+    if (running) return res.status(409).json({ error: '请等待回测结束。' });
+    const template = db.listSchemes().find(t => t.id === req.params.id);
+    const info = db.listHoldouts().find(s => s.id === req.params.setId);
+    if (!template || !info) return res.status(404).json({ error: '找不到个人模板或测试集。' });
+    const { plan } = fixedPlan(db, template, info);
+    const best = db.bestVersion(info.id, template, plan);
+    const undo = req.body?.undo === true;
+    const rules = undo ? best?.backup : best?.info.current ? undefined : best?.rules;
+    if (plan.revision !== req.body?.revision || !rules) {
+      return res.status(409).json({ error: '模板或回测记录已变化，请重新打开测试集。' });
+    }
+    if (conflicts(db.holdoutGuards(), rules.flatMap(r => r.examples))) {
+      return res.status(409).json({ error: '该版本含有后来留作独立测试的材料，已保留当前模板。' });
+    }
+    return res.json(db.restoreRules(info.id, template, plan, rules, undo));
+  });
+  router.all('/:id/sets/:setId/versions', async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'POST') return res.sendStatus(405);
+    if (running && req.method === 'POST') return res.status(409).json({ error: '已有回测在运行。' });
+    const { id, setId } = req.params;
+    const ids = setId.split(',');
+    const chosen = new Set(ids);
+    if (chosen.size !== ids.length || chosen.has('')) return res.status(400).json({ error: '请选择不同的测试集。' });
+    const sets = db.listHoldouts().filter(s => chosen.has(s.id));
+    const prepared = sets.length === ids.length && rankingPlan(db, id, sets);
+    if (!prepared) return res.status(404).json({ error: '模板或测试集不可用。' });
+    const { plan, key, groups, settings, guards } = prepared;
+    if (req.method === 'GET') return res.set('Cache-Control', 'no-store').json(plan);
+    if (req.body?.revision !== plan.revision) return res.status(409).json({ error: '模板或引擎已变化，请重新打开批量回测。' });
+    const { approval } = req.body;
+    const head = plan.head;
+    const numbers: number[] = approval !== undefined ? [head, head + 1] :
+      Array.isArray(req.body.numbers) ? req.body.numbers : [];
+    if (approval === undefined && (numbers.length < 2 || numbers.length > head || new Set(numbers).size !== numbers.length ||
+        numbers.some(n => !Number.isInteger(n) || n < 1 || n > head || plan.blocked[n]))) {
+      return res.status(400).json({ error: '请至少选择两个不同且可完整回测的版本。' });
+    }
+    if (plan.mode === 'gemini' && (!settings.geminiApiKey.trim() || req.body.confirmCloud !== true)) {
+      return res.status(400).json({ error: '请配置密钥并确认云端发送范围。' });
+    }
+    if (approval !== undefined) {
+      if (approval?.confirmed !== true) return res.status(400).json({ error: '需要确认修改内容。' });
+      if (!plan.last || approval.rankingAt !== plan.last.at) return res.status(409).json({ error: '排名已更新，请重新查看建议。' });
+      const previous = db.versionSnapshot(id, head)!;
+      const rules = applyCriteria(previous, plan.suggestions, approval.changes);
+      if (!rules) return res.status(400).json({ error: '请选择有效且有变化的判断标准。' });
+      db.saveScheme({ ...previous, rules }, previous, '优化判断标准 · 基于 V' + head);
+    }
+    running = true;
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+    res.set({ 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store, no-transform' });
+    res.flushHeaders();
+    const emit = (event: RankingEvent) => res.write(JSON.stringify(event) + '\n');
+    try {
+      if (approval) emit({ savedVersion: head + 1 });
+      const adapter = createAdapter(settings);
+      const limiter = quotaLimiter(db, plan);
+      const entries = [];
+      let completed = 0;
+      for (const number of numbers) {
+        const template = db.versionSnapshot(id, number);
+        if (!template) throw new Error('模板已删除，本次排名未保存。');
+        const runs = [];
+        for (const { set, cases } of groups) {
+          const { pairs, blocked } = matchCases(template, set, cases, guards);
+          if (blocked || pairs.length !== set.size) throw new Error('版本无法完整回测。');
+          const results = await runPairs(db, { ...plan, holdout: set }, pairs, adapter, controller.signal,
+            () => emit({ version: number, setName: set.name, completed: ++completed }), limiter);
+          controller.signal.throwIfAborted();
+          const examples = [...new Set(pairs.map(p => p.rule))].flatMap(r => r.examples).filter(personal).length;
+          const run = report({ ...plan, samples: cases.map(c => c.sample), examples }, template, results);
+          runs.push({ set, run });
+        }
+        entries.push({ template, number, runs });
+      }
+      const current = db.getSettings();
+      if (db.versionHead(id) !== (approval ? head + 1 : head) || current.adapterMode !== plan.mode || resolveModelId(current.model) !== plan.model) {
+        throw new Error('模板或模型发生变化，未保存本次排名。');
+      }
+      emit({ ranking: db.saveRanking(key, entries, rankingMistakes(groups, entries), approval ? head : undefined) });
+    } catch (err) {
+      if (!controller.signal.aborted) emit({ error: err instanceof Error ? err.message : '批量回测失败。' });
+    } finally {
+      running = false;
+      res.end();
+    }
+  });
+
   router.get('/:id/sets', (_req, res) => res.json(db.listHoldouts()));
   router.post('/:id/sets', (req, res) => {
     const template = find(req.params.id);
@@ -209,12 +302,14 @@ export function backtestRouter(db: WorkbenchDB) {
             fixedPlan(db, current, plan.holdout).plan.revision !== plan.revision) {
           throw new Error('回测期间模板、引擎或候选材料已变化，未保存本次结果。');
         }
-        const saved = db.saveComparedScheme(staged.after, staged.previous, plan.holdout.id, { before: baseline, after: run });
+        const saved = db.saveComparedScheme(staged.after, staged.previous, plan.holdout.id, { before: baseline, after: run, baselineRules: staged.before.rules });
         emit({ saved, report: run, revision: holdoutRevision(plan.holdout.id, saved, plan, (plan.runs?.length ?? 0) + 2) });
       } else if (plan.holdout) {
         const run = report(plan, template, results);
-        db.recordHoldout(plan.holdout.id, run);
-        emit({ report: run, revision: holdoutRevision(plan.holdout.id, template, plan, (plan.runs?.length ?? 0) + 1) });
+        if (!find(template.id)) throw new Error('模板已删除，未保存成绩。');
+        db.recordHoldout(plan.holdout.id, run, template);
+        emit({ report: run, best: db.bestVersion(plan.holdout.id, template, plan)?.info,
+          revision: holdoutRevision(plan.holdout.id, template, plan, (plan.runs?.length ?? 0) + 1) });
       } else {
         const summary = summarize(plan, results);
         if (summary.paired && find(template.id)?.updatedAt === template.updatedAt) db.saveBacktest(template.id, summary);

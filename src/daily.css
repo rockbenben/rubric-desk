@@ -207,3 +207,64 @@ a[aria-disabled=true] { opacity: .5; pointer-events: none; }
 .effects .btn { flex-shrink: 0; }
 .effects .test-row > p { white-space: pre-wrap; }
 .holdouts .past-effects { width: 100%; }
+.holdouts .best-version { margin-top: 14px; gap: 6px; border: 1px solid var(--border); }
+.best-version .desk-line { flex-wrap: wrap; }
+.best-version strong { display: inline-flex; align-items: center; gap: 6px; color: var(--primary); }
+.template-grid .test-link { flex-wrap: wrap; gap: 4px; }
+.versions { width: min(930px, 96%); }
+.versions h3 { font-size: 15px; margin: 18px 0 8px; }
+.versions section { margin: 8px 0; gap: 8px; }
+.versions .desk-line { flex-wrap: wrap; }
+.versions [role=status] { color: var(--success); }
+.versions summary, .versions .plain { color: var(--primary); }
+.version-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.version-pair small { display: block; margin: 4px 0; }
+.versions .selectors { position: sticky; top: -24px; background: white; padding-block: 12px 6px; z-index: 1; }
+.versions .select { width: 100%; text-overflow: ellipsis; }
+.versions .selectors .plain { padding: 6px 0; }
+.version-pair.values > div { padding: 10px; background: white; border: 1px solid var(--border); border-radius: 8px; }
+.versions .snapshot, .version-pair.values, .versions details p { white-space: pre-wrap; line-height: 1.6; }
+.version-pair.changed > div:first-child { background: #fff7ed; border-color: #fed7aa; }
+.version-pair.changed > div:last-child { background: #eefbf5; border-color: #bbebd4; }
+.version-tabs { display: flex; gap: 20px; border-bottom: 1px solid var(--border); margin: 12px 0; }
+.versions .version-tabs button { padding: 9px 0; color: var(--text-muted); }
+.versions .version-tabs [aria-pressed=true] { color: var(--primary); border-bottom: 2px solid; font-weight: 600; }
+.ranking .test-list { max-height: 26vh; }
+.rank-option, .rank-row { display: grid; grid-template-columns: auto 110px 1fr auto; align-items: center; gap: 8px; padding: 9px 4px; }
+.rank-option { cursor: pointer; }
+.rank-option:has(:checked) { background: var(--primary-soft); }
+.rank-option .loss { grid-column: 2 / -1; }
+.rank-option + .rank-option, .rank-row + .rank-row { border-top: 1px solid var(--border); }
+.rank-row { grid-template-columns: 68px 1fr 110px 84px 150px; }
+.rank-row strong { font-size: 18px; color: var(--primary); }
+.versions .ranking section { margin-top: 18px; }
+@media (max-width: 700px) {
+  .rank-option, .rank-row { display: flex; flex-wrap: wrap; }
+}
+.ranking .rank-sets { max-height: 18vh; }
+.rank-sets .rank-option { grid-template-columns: auto 1fr 1fr auto; overflow-wrap: anywhere; }
+.rank-detail { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+  color: var(--text-muted); font-size: 13px; overflow-wrap: anywhere; }
+.rank-detail b { color: var(--primary); background: var(--primary-soft); padding: 3px 8px; border-radius: 5px; }
+.mistakes { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+.versions .mistakes h3 { margin: 0; }
+.mistakes .desk-line { gap: 8px; }
+.versions .mistakes .select { width: auto; padding: 5px 8px; }
+.mistake-filters, .mistake-answers { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.mistake-filters .btn { padding: 6px 10px; font-size: 13px; }
+.mistake-filters [aria-pressed=true] { background: var(--primary); color: white; }
+.mistake-list article { background: white; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+  margin-top: 8px; overflow-wrap: anywhere; }
+.mistake-list p { white-space: pre-wrap; margin: 6px 0; }
+.mistake-question { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; font-size: 13px; }
+.mistake-answers { gap: 6px 18px; margin-bottom: 0; }
+.mistakes .gain { color: var(--success); }
+.mistakes .loss { color: var(--danger); }
+.criteria-review, .optimization-result { background: white; border: 1px solid var(--border); border-radius: 8px;
+  margin: 12px 0; padding: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.criteria-review article { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 12px; }
+.criteria-review ul { padding-left: 20px; margin: 8px 0; }
+.criteria-review textarea.input { width: 100%; height: auto; resize: vertical; display: block; line-height: 1.6; margin: 6px 0; }
+.criteria-review input[type=number] { width: 96px; margin-left: 8px; }
+.optimization-result strong { color: var(--primary); }
+.optimization-result p { margin-bottom: 0; }

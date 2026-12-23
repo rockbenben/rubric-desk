@@ -35,12 +35,9 @@ export function holdoutRevision(id: string, template: ProcessingScheme,
   return sha256(JSON.stringify([id, template, engine.mode, engine.model, count]));
 }
 
-export function fixedPlan(db: WorkbenchDB, template: ProcessingScheme, info: HoldoutInfo) {
-  const cases = db.holdoutCases(info.id);
-  const { adapterMode: mode, model: configured } = db.getSettings();
-  const model = resolveModelId(configured);
+export function matchCases(template: ProcessingScheme, info: HoldoutInfo, cases: FrozenCase[],
+  guards = new Set(cases.flatMap(c => c.guards))) {
   const pairs: Pair[] = [];
-  const guards = new Set(cases.flatMap(c => c.guards));
   let blocked: string | undefined;
   const active = template.rules.filter(r => r.enabled);
   if (info.templateId !== template.id && !presets.some(t => t.id === info.templateId) &&
@@ -56,9 +53,18 @@ export function fixedPlan(db: WorkbenchDB, template: ProcessingScheme, info: Hol
     }
     pairs.push({ ...c, rule: matches[0] });
   }
+  return { pairs, blocked };
+}
+
+export function fixedPlan(db: WorkbenchDB, template: ProcessingScheme, info: HoldoutInfo) {
+  const cases = db.holdoutCases(info.id);
+  const { adapterMode: mode, model: configured } = db.getSettings();
+  const model = resolveModelId(configured);
+  const { pairs, blocked } = matchCases(template, info, cases);
   const runs = db.holdoutRuns(info.id);
   const plan: TestPlan = {
     holdout: info, mode, model, runs, blocked,
+    best: db.bestVersion(info.id, template, { mode, model })?.info,
     revision: holdoutRevision(info.id, template, { mode, model }, runs.length),
     samples: cases.map(c => c.sample),
     examples: [...new Set(pairs.map(p => p.rule))].flatMap(r => r.examples).filter(personal).length,
@@ -69,7 +75,7 @@ export function fixedPlan(db: WorkbenchDB, template: ProcessingScheme, info: Hol
 
 export const ruleVersion = (rules: ProcessingScheme['rules']) => sha256(JSON.stringify(rules)).slice(0, 8);
 
-export function report(plan: TestPlan, template: ProcessingScheme, results: TestResult[]): HoldoutRun {
+export function report(plan: Pick<TestPlan, 'samples' | 'mode' | 'model' | 'examples'>, template: ProcessingScheme, results: TestResult[]): HoldoutRun {
   const predictions = Object.fromEntries(results.map(r => [r.id, r.after]));
   if (results.length !== plan.samples.length || plan.samples.some(s => !predictions[s.id])) {
     throw new Error('有题目未取得有效答案，未纳入历次对比。请重试整套题。');

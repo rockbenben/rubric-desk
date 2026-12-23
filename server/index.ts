@@ -610,6 +610,34 @@ export async function createApp(dbPath?: string) {
     res.json({ schemes: db.listSchemes() });
   });
 
+  app.get('/api/schemes/:id/versions', (req, res) => {
+    const versions = db.listVersions(req.params.id);
+    if (!versions.length) return res.status(404).json({ error: '模板不存在或已删除。' });
+    return res.set('Cache-Control', 'no-store').json(versions);
+  });
+
+  app.get('/api/schemes/:id/versions/:number', (req, res) => {
+    const detail = db.versionDetail(req.params.id, Number(req.params.number));
+    if (!detail) return res.status(404).json({ error: '找不到该版本。' });
+    return res.set('Cache-Control', 'no-store').json(detail);
+  });
+
+  app.post('/api/schemes/:id/versions/:number/restore', (req, res) => {
+    const { id } = req.params;
+    const number = Number(req.params.number);
+    const current = db.listSchemes().find(t => t.id === id);
+    const detail = db.versionDetail(id, number);
+    if (!current || !detail) return res.status(404).json({ error: '找不到该模板版本。' });
+    const head = db.versionHead(id);
+    if (head !== req.body?.head || head === number) {
+      return res.status(409).json({ error: '当前版本已变化，请重新打开版本历史。' });
+    }
+    if (conflicts(db.holdoutGuards(), detail.template.rules.flatMap(r => r.examples))) {
+      return res.status(409).json({ error: '历史示例与现有独立测试集重合，已保留当前模板。' });
+    }
+    return res.json(db.saveScheme(detail.template, current, '恢复自 V' + number));
+  });
+
   app.post('/api/schemes', (req, res) => {
     const previous = req.body?.editId ? db.listSchemes().find(s => s.id === req.body.editId) : undefined;
     if (req.body?.editId && !previous) return res.status(404).json({ error: '模板已删除' });

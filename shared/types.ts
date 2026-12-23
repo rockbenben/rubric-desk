@@ -283,3 +283,25 @@ export interface WorkspaceSummary {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface SchemeVersion {
+  number: number;
+  at: string;
+  reason: string;
+  examples: number;
+}
+
+export interface VersionScore {
+  setId: string;
+  setName: string;
+  mode: AdapterMode;
+  model: ModelId;
+  at: string;
+  correct: number;
+  size: number;
+}
+
+export interface VersionDetail {
+  template: ProcessingScheme;
+  scores: VersionScore[];
+}

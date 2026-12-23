@@ -67,7 +67,16 @@ export function negativeEffects(run: HoldoutRun) {
     e.correct !== undefined && e.correct > run.correct) ?? [];
 }
 
+export interface BestScore {
+  at: string;
+  version: string;
+  correct: number;
+  examples: number;
+  stage: '加入前' | '加入后' | '撤销后' | '独立回测';
+}
+
 export interface TestPlan {
+  best?: BestScore & { current: boolean; canUndo: boolean };
   holdout?: HoldoutInfo;
   runs?: HoldoutRun[];
   blocked?: string;
@@ -99,7 +108,7 @@ export interface TestSummary {
   failed: number;
 }
 
-export type TestEvent = { analyzing: number } | { report: HoldoutRun; revision: string; saved?: ProcessingScheme } | { result: TestResult } | { summary: TestSummary } | { error: string };
+export type TestEvent = { analyzing: number } | { report: HoldoutRun; revision: string; saved?: ProcessingScheme; best?: TestPlan['best'] } | { result: TestResult } | { summary: TestSummary } | { error: string };
 
 export function summarize(plan: TestPlan, results: TestResult[]): TestSummary {
   const summary: TestSummary = {
@@ -123,3 +132,58 @@ export function summarize(plan: TestPlan, results: TestResult[]): TestSummary {
   }
   return summary;
 }
+
+export interface RankingMistake extends Pick<TestCase, 'id' | 'materialGroup' | 'question' | 'expected' | 'preview'> {
+  setId: string;
+  wrong: Record<number, string>;
+}
+
+export function mistakeKind(item: RankingMistake, base: number, target: number) {
+  const before = item.wrong[base] !== undefined;
+  const after = item.wrong[target] !== undefined;
+  if (before) return after ? '共同错误' : '已纠正错误';
+  return after ? '新增错误' : '其他版本出错';
+}
+
+export interface CriteriaChange {
+  key: string;
+  instructions: string;
+  threshold?: number;
+}
+
+export interface CriteriaSuggestion extends CriteriaChange {
+  name: string;
+  original: string;
+  originalThreshold?: number;
+  findings: string[];
+  count: number;
+}
+
+export interface CriteriaApproval {
+  confirmed: true;
+  rankingAt: string;
+  changes: CriteriaChange[];
+}
+
+export interface VersionRanking {
+  optimizedFrom?: number;
+  mistakes?: RankingMistake[];
+  at: string;
+  rows: Array<{ number: number; correct: number; rank: number; bySet?: Record<string, number>; spread?: number; minimum?: number }>;
+}
+
+export interface RankingPlan {
+  revision: string;
+  set: HoldoutInfo;
+  sets: HoldoutInfo[];
+  mode: AdapterMode;
+  model: ModelId;
+  attachments: number;
+  local: number;
+  blocked: Record<number, string>;
+  last?: VersionRanking;
+  suggestions: CriteriaSuggestion[];
+  head: number;
+}
+
+export type RankingEvent = { savedVersion: number } | { version: number; completed: number; setName?: string } | { ranking: VersionRanking } | { error: string };
