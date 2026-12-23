@@ -206,7 +206,7 @@ export function backtestRouter(db: WorkbenchDB) {
   router.all(['/:id/sets/:setId/versions', '/:id/repair'], async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'POST') return res.sendStatus(405);
     if (running && req.method === 'POST') return res.status(409).json({ error: '已有回测在运行。' });
-    const { id } = req.params;
+    const id = String(req.params.id);
     const repair = req.params.setId === undefined;
     const holdouts = db.listHoldouts();
     const ids = repair ? holdouts.filter(s => s.templateId === id && s.purpose !== 'validation').map(s => s.id)

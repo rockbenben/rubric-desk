@@ -255,7 +255,7 @@ DecisionDesk（`decision-desk`）用 Gemini Decision 2 辅助日常筛选、分�
 
 ## 快速启动（Web / 本地开发）
 
-请使用 Node.js 22.12 或更高版本。CI 使用 Node.js 24。
+请使用 Node.js 22.12 或更高版本。CI 使用 Node.js 26。
 
 ```bash
 npm ci
@@ -286,7 +286,7 @@ npm run build
 npm run tauri:build
 ```
 
-如需在桌面端开发模式下热重载，可在 `src-tauri/tauri.conf.json` 的 `build` 节点补充 `"devUrl"` 指向 Vite 开发端口后运行 `npm run tauri:dev`。
+桌面端开发模式可直接运行 `npm run tauri:dev`（`src-tauri/tauri.conf.json` 已配置 `devUrl` 指向 Vite 开发端口）。
 
 ## 构建与合成数据验收
 

@@ -751,10 +751,10 @@ export async function createApp(dbPath?: string) {
   });
 
   // Serve built frontend if dist/ exists
-  const distDir = path.resolve(process.cwd(), 'dist');
+  const distDir = process.env.DECISION_DESK_DIST_DIR || path.resolve(process.cwd(), 'dist');
   if (fs.existsSync(distDir)) {
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('/{*splat}', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

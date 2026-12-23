@@ -1,19 +1,7 @@
-import { createRequire } from 'node:module';
 import mammoth from 'mammoth';
+import { PDFParse } from 'pdf-parse';
 import * as XLSX from 'xlsx';
 import type { RawInputFile } from '../../shared/types.js';
-
-const require = createRequire(import.meta.url);
-
-type PdfParseFn = (dataBuffer: Uint8Array) => Promise<{ text: string; numpages?: number }>;
-
-let cachedPdfParse: PdfParseFn | null = null;
-function getPdfParse(): PdfParseFn {
-  if (!cachedPdfParse) {
-    cachedPdfParse = require('pdf-parse/lib/pdf-parse.js') as PdfParseFn;
-  }
-  return cachedPdfParse;
-}
 
 const DOCX_EXT_RE = /\.docx$/i;
 const EXCEL_EXT_RE = /\.(xlsx|xls|ods)$/i;
@@ -113,12 +101,11 @@ export async function extractRichFile(file: RawInputFile): Promise<RawInputFile>
     }
   }
 
+  const parser = new PDFParse({ data: new Uint8Array(buffer) });
   try {
-    const pdfParse = getPdfParse();
-    // PDF.js expects Uint8Array.slice() to copy, unlike Buffer.slice().
-    const parsed = await pdfParse(new Uint8Array(buffer));
+    const parsed = await parser.getText();
     const extracted = (parsed.text || '').replace(/\n{3,}/g, '\n\n').trim();
-    const pageNote = parsed.numpages ? `（共 ${parsed.numpages} 页）` : '';
+    const pageNote = parsed.total ? `（共 ${parsed.total} 页）` : '';
     return {
       ...file,
       mimeType: 'application/pdf',
@@ -130,6 +117,8 @@ export async function extractRichFile(file: RawInputFile): Promise<RawInputFile>
       mimeType: 'application/pdf',
       content: `[PDF 文本提取受限：${file.name} (${err instanceof Error ? err.message : String(err)})，仍可发送原 PDF 附件给多模态模型判断]`,
     };
+  } finally {
+    await parser.destroy().catch(() => {});
   }
 }
 

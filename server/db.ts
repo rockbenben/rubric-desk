@@ -68,7 +68,7 @@ export class WorkbenchDB {
   private persistTimer: NodeJS.Timeout | null = null;
 
   constructor(dbPath?: string) {
-    this.dbPath = dbPath || path.resolve(process.cwd(), 'data', 'materialdesk.sqlite');
+    this.dbPath = dbPath || process.env.DECISION_DESK_DB_PATH || path.resolve(process.cwd(), 'data', 'materialdesk.sqlite');
   }
 
   async init(): Promise<void> {
