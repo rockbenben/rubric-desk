@@ -35,6 +35,7 @@ export interface HoldoutInfo {
   size: number;
   materials?: number;
   poolSize?: number;
+  purpose?: 'test' | 'validation';
 }
 
 export interface ExampleEffect {
@@ -160,13 +161,29 @@ export interface CriteriaSuggestion extends CriteriaChange {
 }
 
 export interface CriteriaApproval {
+  minimum?: number;
   confirmed: true;
   rankingAt: string;
   changes: CriteriaChange[];
 }
 
+export interface ValidationScore {
+  target?: number;
+  at: string;
+  setId: string;
+  name: string;
+  mode: AdapterMode;
+  model: ModelId;
+  base: number;
+  size: number;
+  before: number;
+  after: number;
+}
+
 export interface VersionRanking {
+  validation?: ValidationScore[];
   optimizedFrom?: number;
+  optimizedTo?: number;
   mistakes?: RankingMistake[];
   at: string;
   rows: Array<{ number: number; correct: number; rank: number; bySet?: Record<string, number>; spread?: number; minimum?: number }>;
@@ -182,8 +199,17 @@ export interface RankingPlan {
   local: number;
   blocked: Record<number, string>;
   last?: VersionRanking;
+  validation: {
+    sets: HoldoutInfo[];
+    skipped: string[];
+    size: number;
+    attachments: number;
+    local: number;
+  };
   suggestions: CriteriaSuggestion[];
   head: number;
+  active: number;
+  minimum: number;
 }
 
 export type RankingEvent = { savedVersion: number } | { version: number; completed: number; setName?: string } | { ranking: VersionRanking } | { error: string };

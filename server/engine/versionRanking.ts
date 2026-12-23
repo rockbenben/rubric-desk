@@ -48,15 +48,33 @@ export function rankingPlan(db: WorkbenchDB, id: string, sets: HoldoutInfo[]) {
     }
   }
   const head = versions[0].number;
+  const active = versions.find(v => !v.review || v.review.published)!.number;
+  const minimum = versions.find(v => v.review)?.review?.minimum ?? 90;
+  const current = db.versionSnapshot(id, active)!;
+  const skipped: string[] = [];
+  const validationGroups = db.listHoldouts()
+    .filter(s => s.purpose === 'validation' && s.templateId === id)
+    .map(set => ({ set, cases: db.holdoutCases(set.id) }))
+    .filter(({ set, cases }) => {
+      if (cases.length === set.size && cases.length && !matchCases(current, set, cases, guards).blocked) return true;
+      skipped.push(set.name);
+      return false;
+    });
+  const validationSamples = validationGroups.flatMap(g => g.cases.map(c => c.sample));
+  const validation = {
+    sets: validationGroups.map(g => g.set), skipped, size: validationSamples.length,
+    attachments: validationSamples.reduce((n, s) => n + s.attachments, 0),
+    local: validationSamples.filter(s => s.originalMode === 'mock').length,
+  };
   const last = db.lastRanking(id, key, mode, model);
   const plan: RankingPlan = {
-    head, last,
-    suggestions: last?.mistakes?.length && !blocked[head]
-      ? suggestCriteria(db.versionSnapshot(id, head)!, head, last.mistakes, groups) : [],
+    head, active, minimum, last, validation,
+    suggestions: last?.mistakes?.length && !blocked[active]
+      ? suggestCriteria(current, active, last.mistakes, groups) : [],
     set: sets[0], sets, mode, model, blocked,
     attachments: samples.reduce((n, s) => n + s.attachments, 0),
     local: samples.filter(s => s.originalMode === 'mock').length,
-    revision: sha256(JSON.stringify([id, versions[0].number, key, mode, model, blocked])),
+    revision: sha256(JSON.stringify([id, head, active, key, mode, model, blocked, validation])),
   };
-  return { plan, key, settings, groups, guards };
+  return { plan, key, settings, groups, guards, validationGroups };
 }

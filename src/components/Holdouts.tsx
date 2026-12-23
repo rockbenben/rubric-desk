@@ -3,7 +3,8 @@ import { ExampleEffects, type RemoveNegative, type UndoExamples } from './Exampl
 import { BulkExamples } from './BulkExamples';
 import { Plus, Trash2, Trophy, X } from 'lucide-react';
 import { shuffleMaterials, splitCount } from '../../shared/backtest';
-import type { HoldoutInfo, HoldoutRun, TestPlan, TestResult } from '../../shared/backtest';
+import { presets } from '../../shared/quick';
+import type { ValidationScore, HoldoutInfo, HoldoutRun, TestPlan, TestResult } from '../../shared/backtest';
 import type { ProcessingScheme } from '../../shared/types';
 import { api } from '../api';
 
@@ -103,6 +104,9 @@ export function Holdouts({ template: initial, reload, close }: {
   const controller = useRef<AbortController | null>(null);
   const [sets, setSets] = useState<HoldoutInfo[]>([]);
   const [id, setId] = useState<string>();
+  const [validation, setValidation] = useState(false);
+  const [scores, setScores] = useState<ValidationScore[]>();
+  const active = sets.find(s => s.id === id && s.purpose === 'validation');
   const [plan, setPlan] = useState<TestPlan>();
   const [name, setName] = useState(template.name + ' · 测试集');
   const [order, setOrder] = useState<string[]>([]);
@@ -135,6 +139,13 @@ export function Holdouts({ template: initial, reload, close }: {
     if (id === undefined) return;
     let live = true;
     setPlan(undefined); setManual(undefined); setRatio('20'); setOrder([]); setResults([]); setError('');
+    setScores(undefined);
+    if (active) {
+      api.validationScores(active.templateId, active.id).then(next => {
+        if (live) setScores(next);
+      }).catch(e => { if (live) problem(e); });
+      return () => { live = false; };
+    }
     api.backtestPlan(template.id, id ? '?set=' + id : '?pool=1').then(next => {
       if (!live) return;
       if (!next.holdout) {
@@ -145,24 +156,26 @@ export function Holdouts({ template: initial, reload, close }: {
       setPlan(next);
     }).catch(e => { if (live) problem(e); });
     return () => { live = false; };
-  }, [template, id]);
+  }, [template, id, active]);
 
   const save = async () => {
     if (!plan || !name.trim() || !chosen.size) return;
-    if (!confirm('留出 ' + held + ' 份材料（' + chosen.size + ' 题），其余 ' + remaining + ' 份可用于积累示例。将选中的题目、脱敏输入、原始附件和人工答案独立保存在本机。删除原历史不会删除测试集。确认留出？')) return;
+    if (!confirm((validation ? '独立验证集仅用于优化后验收。' : '') + '留出 ' + held + ' 份材料（' + chosen.size + ' 题），其余 ' + remaining + ' 份可用于积累示例。将选中的题目、脱敏输入、原始附件和人工答案独立保存在本机。删除原历史不会删除测试集。确认留出？')) return;
     setPending(true); setError('');
     try {
-      const next = await api.createHoldout(template.id, plan.revision, [...chosen], name.trim());
-      setSets([next, ...sets]); setId(next.id); setMessage('已固定题目和答案，可以运行首轮基准。');
+      const next = await api.createHoldout(template.id, plan.revision, [...chosen], name.trim(), validation ? 'validation' : 'test');
+      setSets([next, ...sets]); setId(next.id);
+      setMessage(validation ? '独立验证集已保存，确认优化判断标准后自动验收。' : '已固定题目和答案，可以运行首轮基准。');
+      setValidation(false); setName(template.name + ' · 测试集');
     } catch (e) { problem(e); } finally { setPending(false); }
   };
 
   const remove = async () => {
-    if (!id || !confirm('删除这套测试题、独立保存的材料、历次成绩和相关最佳版本？原判断记录不受影响。')) return;
+    if (!id || !confirm('删除这套题、独立保存的材料、历次成绩和相关最佳版本？原判断记录不受影响。')) return;
     setPending(true);
     try {
       await api.deleteHoldout(template.id, id);
-      setSets(sets.filter(s => s.id !== id)); setId(''); setMessage('已删除测试集。');
+      setSets(sets.filter(s => s.id !== id)); setId(''); setMessage(active ? '已删除验证集。' : '已删除测试集。');
     } catch (e) { problem(e); } finally { setPending(false); }
   };
 
@@ -238,16 +251,42 @@ export function Holdouts({ template: initial, reload, close }: {
       <select className="select" aria-label="选择测试集" disabled={pending} value={id ?? ''}
         onChange={e => { setMessage(''); setId(e.target.value); }}>
         <option value="">从已复核记录新建</option>
-        {sets.map(s => <option key={s.id} value={s.id}>{s.name} · {s.size} 题 · {date(s.createdAt)}</option>)}
+        {sets.map(s => <option key={s.id} value={s.id}>{s.purpose === 'validation' ? '【验证】' : ''}{s.name} · {s.size} 题 · {date(s.createdAt)}</option>)}
       </select>
       {id && <><button className="plain" disabled={pending} onClick={() => { setMessage(''); setId(''); }}><Plus size={15}/>新建</button>
         <button className="plain" disabled={pending} aria-label="删除测试集" onClick={remove}><Trash2 size={16}/></button></>}
     </div>
     {error && <p role="alert">{error}</p>}
     {message && <p role="status">{message}</p>}
-    {!plan && !error && <p>正在读取本机记录…</p>}
-    {plan && <>
+    {active && <section>
+      <h3>独立验证集 · {active.name}</h3>
+      <p>{active.templateName} · {active.size} 题。仅在该模板确认优化后自动验收，不展示逐题答案，不参与生成建议或积累示例。</p>
+      {scores?.length === 0 && <p>暂无验收成绩。请在「版本历史 → 批量回测」中查看并确认修改建议。</p>}
+      {scores?.map(s => <div className="run-log" key={s.target ?? s.base + 1}>
+        <small>{date(s.at)} · {s.mode === 'mock' ? '本地模拟' : '云端'} · {s.model}</small>
+        <div>V{s.base} {percent(s.before, s.size)}%（{s.before}/{s.size}） → V{s.target ?? s.base + 1} {percent(s.after, s.size)}%（{s.after}/{s.size}）
+          <b className={s.after < s.before ? 'loss' : 'gain'}>{s.after === s.before ? '持平' :
+            (s.after > s.before ? '提升 ' : '下降 ') + percent(Math.abs(s.after - s.before), s.size) + ' 个百分点'}</b>
+        </div>
+      </div>)}
+    </section>}
+    {!plan && !error && (!active || !scores) && <p>正在读取本机记录…</p>}
+    {plan && !active && <>
       {!plan.holdout ? <>
+        {!presets.some(p => p.id === template.id) && <>
+          <label>题集用途 <select className="select" value={validation ? 'validation' : 'test'} disabled={pending}
+            onChange={e => {
+              const next = e.target.value === 'validation';
+              setValidation(next);
+              if (name === template.name + (validation ? ' · 验证集' : ' · 测试集')) {
+                setName(template.name + (next ? ' · 验证集' : ' · 测试集'));
+              }
+            }}>
+            <option value="test">测试集 · 发现问题与优化标准</option>
+            <option value="validation">独立验证集 · 最终验收</option>
+          </select></label>
+          <p>用途保存后固定。验证集请留出未参与调优的新材料，确认优化时会自动比较两版成绩。</p>
+        </>}
         {order.length >= 2 && <section className="split-panel">
           <div className="desk-line">
             <label>随机留出 <input className="input" type="number" min={1} max={99} step={1}
@@ -261,10 +300,10 @@ export function Holdouts({ template: initial, reload, close }: {
           {!manual && !count ? <p role="alert">请输入 1 到 99 之间的整数。</p> :
             <p aria-live="polite">{manual ? '手动选择' : '自动划分'} · 共 {order.length} 份材料，留出 <b>{held} 份</b>
               （{percent(held, order.length)}%），其余 <b>{remaining} 份</b> 可积累示例。</p>}
-          <small>同一材料的多道题一起抽取，四舍五入后两边至少各留 1 份。可手动调整勾选。留出材料的其他题目也不能加入示例。保存测试集后可批量添加其余示例。</small>
+          <small>同一材料的多道题一起抽取，四舍五入后两边至少各留 1 份。可手动调整勾选。留出材料的其他题目也不能加入示例。</small>
         </section>}
         {order.length === 1 && <p>仅有 1 份可用材料。可手动勾选，或再复核一些材料后自动划分。</p>}
-        <label>测试集名称<input className="input" value={name} onChange={e => setName(e.target.value)}/></label>
+        <label>{validation ? '验证集名称' : '测试集名称'}<input className="input" value={name} onChange={e => setName(e.target.value)}/></label>
         <p className="skip-info">可选 {plan.samples.length} 题 · 已留出 {plan.skipped.reserved ?? 0} · 示例材料 {plan.skipped.used} ·
           重复 {plan.skipped.duplicate} · 无法匹配 {plan.skipped.incompatible + plan.skipped.unavailable}</p>
         {!plan.samples.length && <section>没有可用题目。请用当前模板判断新材料并逐项复核，不要把它们加入示例。</section>}
@@ -324,7 +363,7 @@ export function Holdouts({ template: initial, reload, close }: {
       <div className="desk-line test-actions">
         {!plan.holdout ? <>
           <span>已选 {held} 份材料 · {chosen.size} 题 · 仅保存在本机</span>
-          <button className="btn btn-primary" disabled={!chosen.size || !name.trim() || pending} onClick={save}>保存测试集</button>
+          <button className="btn btn-primary" disabled={!chosen.size || !name.trim() || pending} onClick={save}>{validation ? '保存验证集' : '保存测试集'}</button>
         </> : controller.current ? <>
           <span>已完成 {results.length} / {plan.samples.length}</span>
           <button className="btn" onClick={() => controller.current?.abort()}>停止回测</button>

@@ -1,7 +1,8 @@
 import type { FrozenCase } from './engine/holdout.js';
-import type { RankingMistake, VersionRanking, BestScore, HoldoutInfo, HoldoutRun, TestPlan, TestSummary } from '../shared/backtest.js';
+import type { ValidationScore, RankingMistake, VersionRanking, BestScore, HoldoutInfo, HoldoutRun, TestPlan, TestSummary } from '../shared/backtest.js';
 import type { QuickRecord } from '../shared/quick.js';
 import fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import initSqlJs, { type Database as SqlJsDatabase } from 'sql.js';
@@ -15,6 +16,7 @@ import type {
   MaterialItem,
   ProcessingScheme,
   SchemeVersion,
+  ReleaseReview,
   VersionDetail,
   VersionScore,
   RawSourceRecord,
@@ -207,6 +209,14 @@ export class WorkbenchDB {
       CREATE TABLE IF NOT EXISTS scheme_versions (
         scheme_id TEXT NOT NULL, number INTEGER NOT NULL, at TEXT NOT NULL, reason TEXT NOT NULL,
         examples INTEGER NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(scheme_id, number)
+      );
+      CREATE TABLE IF NOT EXISTS release_reviews (
+        scheme_id TEXT NOT NULL, number INTEGER NOT NULL, review TEXT NOT NULL,
+        PRIMARY KEY (scheme_id, number)
+      );
+      CREATE TABLE IF NOT EXISTS validation_scores (
+        scheme_id TEXT NOT NULL, set_id TEXT NOT NULL, base INTEGER NOT NULL, score TEXT NOT NULL,
+        PRIMARY KEY(scheme_id, set_id, base)
       );
       CREATE TABLE IF NOT EXISTS version_rankings (
         scheme_id TEXT NOT NULL, set_id TEXT NOT NULL, mode TEXT NOT NULL, model TEXT NOT NULL,
@@ -929,9 +939,90 @@ export class WorkbenchDB {
       'SELECT number FROM scheme_versions WHERE scheme_id=? ORDER BY number DESC LIMIT 1', [id])?.number ?? 0;
   }
 
-  listVersions(id: string) {
-    return this.queryAll<SchemeVersion>(
-      'SELECT number, at, reason, examples FROM scheme_versions WHERE scheme_id=? ORDER BY number DESC', [id]);
+  listVersions(id: string): SchemeVersion[] {
+    const rows = this.queryAll<SchemeVersion & { review_json: string | null }>(
+      `SELECT v.number, v.at, v.reason, v.examples, r.review AS review_json FROM scheme_versions v
+       LEFT JOIN release_reviews r ON r.scheme_id=v.scheme_id AND r.number=v.number
+       WHERE v.scheme_id=? ORDER BY v.number DESC`, [id]);
+    return rows.map(({ review_json, ...version }) =>
+      review_json ? { ...version, review: JSON.parse(review_json) } : version);
+  }
+
+  versionReview(id: string, number: number): ReleaseReview | undefined {
+    const row = this.queryOne<{ review: string }>(
+      'SELECT review FROM release_reviews WHERE scheme_id=? AND number=?', [id, number]);
+    return row && JSON.parse(row.review);
+  }
+
+  // Match the snapshot at use time, before any asynchronous model call.
+  sourceVersion(id: unknown, rules: ProcessingScheme['rules'], updatedAt?: string) {
+    if (typeof id !== 'string' || !Array.isArray(rules)) return;
+    const active = this.listVersions(id).find(v => !v.review || v.review.published);
+    if (!active || (updatedAt && active.at !== updatedAt)) return;
+    const snapshot = this.versionSnapshot(id, active.number);
+    if (snapshot && isDeepStrictEqual(snapshot.rules.filter(r => r.enabled), rules.filter(r => r.enabled))) {
+      return active.number;
+    }
+  }
+
+  warningThreshold(id: string) {
+    const row = this.queryOne<{ v: string }>('SELECT v FROM app_settings WHERE k=?', ['warning:' + id]);
+    return row ? Number(row.v) : 90;
+  }
+
+  setWarningThreshold(id: string, minimum: number) {
+    this.exec('INSERT OR REPLACE INTO app_settings (k, v) VALUES (?, ?)', ['warning:' + id, String(minimum)]);
+    this.saveSync();
+  }
+
+  isCandidateInput(id: unknown, rules: ProcessingScheme['rules']) {
+    if (typeof id !== 'string' || !Array.isArray(rules)) return false;
+    const versions = this.listVersions(id);
+    const pending = versions.filter(v => v.review && !v.review.published);
+    if (!pending.length) return false;
+    const enabled = rules.filter(r => r?.enabled);
+    const matches = (v: SchemeVersion) => isDeepStrictEqual(
+      this.versionSnapshot(id, v.number)?.rules.filter(r => r.enabled), enabled);
+    return pending.some(matches) && !versions.some(v => (!v.review || v.review.published) && matches(v));
+  }
+
+  stageCandidate(template: ProcessingScheme, review: ReleaseReview) {
+    const number = this.versionHead(template.id) + 1;
+    this.db.run('BEGIN');
+    try {
+      const updatedAt = new Date(Math.max(Date.now(), Date.parse(template.updatedAt) + 1)).toISOString();
+      this.addVersion({ ...template, updatedAt }, '优化判断标准 · 基于 V' + review.base);
+      this.exec('INSERT INTO release_reviews (scheme_id, number, review) VALUES (?, ?, ?)',
+        [template.id, number, JSON.stringify(review)]);
+      this.db.run('COMMIT');
+    } catch (e) {
+      this.db.run('ROLLBACK');
+      throw e;
+    }
+    this.saveSync();
+  }
+
+  publishCandidate(id: string, number: number) {
+    const review = this.versionReview(id, number);
+    const candidate = this.versionSnapshot(id, number);
+    if (!review || review.published || !candidate || this.versionHead(id) !== number ||
+        !review.size || review.correct === undefined || 100 * review.correct / review.size < review.minimum) return false;
+    const current = this.listSchemes().find(s => s.id === id);
+    if (!current || current.updatedAt !== this.versionSnapshot(id, review.base)?.updatedAt) return false;
+    const published = new Date().toISOString();
+    this.db.run('BEGIN');
+    try {
+      this.exec('UPDATE schemes SET rules_json=?, updated_at=? WHERE id=?',
+        [JSON.stringify(candidate.rules), candidate.updatedAt, id]);
+      this.exec('UPDATE release_reviews SET review=? WHERE scheme_id=? AND number=?',
+        [JSON.stringify({ ...review, published }), id, number]);
+      this.db.run('COMMIT');
+    } catch (e) {
+      this.db.run('ROLLBACK');
+      throw e;
+    }
+    this.saveSync();
+    return true;
   }
 
   versionSnapshot(id: string, number: number): ProcessingScheme | undefined {
@@ -1075,6 +1166,8 @@ export class WorkbenchDB {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [template.id, number, id, run.mode, run.model,
         run.at, run.correct, Object.keys(run.predictions).length]);
     }
+    const review = number && this.versionReview(template.id, number);
+    if (review && !review.published) return;
     const score: BestScore = {
       version: run.version, at: run.at, correct: run.correct, examples: run.examples,
       stage: run.baselineFor ? '加入前' : run.batch ? '加入后' : run.rollback ? '撤销后' : '独立回测',
@@ -1088,15 +1181,29 @@ export class WorkbenchDB {
       [id, template.id, run.mode, run.model, run.correct, JSON.stringify(score), JSON.stringify(template.rules)]);
   }
 
+  validationScores(id: string, setId: string): ValidationScore[] {
+    return this.queryAll<{ score: string }>(
+      'SELECT score FROM validation_scores WHERE scheme_id=? AND set_id=? ORDER BY base DESC', [id, setId])
+      .map(row => JSON.parse(row.score));
+  }
+
   lastRanking(id: string, setId: string, mode: string, model: string): VersionRanking | undefined {
     const row = this.queryOne<{ ranking: string }>(
       'SELECT ranking FROM version_rankings WHERE scheme_id=? AND set_id=? AND mode=? AND model=?', [id, setId, mode, model]);
-    return row ? JSON.parse(row.ranking) : undefined;
+    if (!row) return;
+    const ranking: VersionRanking = JSON.parse(row.ranking);
+    if (ranking.optimizedFrom) {
+      const scores = this.queryAll<{ score: string }>(
+        'SELECT score FROM validation_scores WHERE scheme_id=? AND base=? ORDER BY rowid', [id, ranking.optimizedTo ? ranking.optimizedTo - 1 : ranking.optimizedFrom]);
+      if (scores.length) ranking.validation = scores.map(s => JSON.parse(s.score));
+    }
+    return ranking;
   }
 
   saveRanking(setId: string, entries: Array<{
     number: number; template: ProcessingScheme; runs: Array<{ set: HoldoutInfo; run: HoldoutRun }>;
-  }>, mistakes: RankingMistake[], optimizedFrom?: number) {
+  }>, mistakes: RankingMistake[], optimizedFrom?: number,
+  validation: Omit<ValidationScore, 'at'>[] = []) {
     const { template, runs } = entries[0];
     const { mode, model } = runs[0].run;
     const rows = entries.map(({ number, runs }) => {
@@ -1110,7 +1217,8 @@ export class WorkbenchDB {
     rows.forEach((row, i) => {
       row.rank = i && row.correct === rows[i - 1].correct ? rows[i - 1].rank : i + 1;
     });
-    const ranking: VersionRanking = { at: new Date().toISOString(), rows, mistakes, optimizedFrom };
+    const ranking: VersionRanking = { at: new Date().toISOString(), rows, mistakes, optimizedFrom,
+      optimizedTo: optimizedFrom ? entries[1].number : undefined };
     this.db.run('BEGIN');
     try {
       for (const entry of entries) {
@@ -1118,6 +1226,22 @@ export class WorkbenchDB {
       }
       this.exec('INSERT OR REPLACE INTO version_rankings (scheme_id, set_id, mode, model, ranking) VALUES (?, ?, ?, ?, ?)',
         [template.id, setId, mode, model, JSON.stringify(ranking)]);
+      if (validation.length) {
+        ranking.validation = validation.map(s => ({ ...s, at: ranking.at }));
+        for (const score of ranking.validation) {
+          this.exec('INSERT INTO validation_scores (scheme_id, set_id, base, score) VALUES (?, ?, ?, ?)',
+            [template.id, score.setId, (score.target ?? score.base + 1) - 1, JSON.stringify(score)]);
+        }
+        const target = entries[1].number;
+        const review = this.versionReview(template.id, target);
+        if (review && review.sets.length === validation.length &&
+            review.sets.every(id => validation.some(s => s.setId === id))) {
+          review.correct = validation.reduce((sum, s) => sum + s.after, 0);
+          review.size = validation.reduce((sum, s) => sum + s.size, 0);
+          this.exec('UPDATE release_reviews SET review=? WHERE scheme_id=? AND number=?',
+            [JSON.stringify(review), template.id, target]);
+        }
+      }
       this.db.run('COMMIT');
     } catch (e) {
       this.db.run('ROLLBACK');
@@ -1175,6 +1299,7 @@ export class WorkbenchDB {
     this.exec('DELETE FROM version_scores WHERE set_id=?', [id]);
     this.exec('DELETE FROM holdout_best WHERE set_id = ?', [id]);
     this.exec('DELETE FROM holdout_runs WHERE set_id = ?', [id]);
+    this.exec('DELETE FROM validation_scores WHERE set_id=?', [id]);
     this.exec('DELETE FROM holdouts WHERE id = ?', [id]);
     this.saveSync();
   }
@@ -1190,7 +1315,10 @@ export class WorkbenchDB {
   }
 
   deleteScheme(schemeId: string): void {
+    this.exec('DELETE FROM app_settings WHERE k = ?', ['warning:' + schemeId]);
     this.exec('DELETE FROM app_settings WHERE k = ?', ['backtest:' + schemeId]);
+    this.exec('DELETE FROM release_reviews WHERE scheme_id=?', [schemeId]);
+    this.exec('DELETE FROM validation_scores WHERE scheme_id=?', [schemeId]);
     this.exec('DELETE FROM version_rankings WHERE scheme_id=?', [schemeId]);
     this.exec('DELETE FROM version_scores WHERE scheme_id=?', [schemeId]);
     this.exec('DELETE FROM scheme_versions WHERE scheme_id=?', [schemeId]);

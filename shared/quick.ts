@@ -6,11 +6,12 @@ export type Rule = Template['rules'][number];
 export interface QuickInput {
   text: string;
   image?: string;
-  template: Template & { id?: string };
+  template: Template & { id?: string; updatedAt?: string };
   mode: AdapterMode;
 }
 
 export interface QuickRecord extends QuickInput {
+  templateVersion?: number;
   id: string;
   createdAt: string;
   hasImage: boolean;

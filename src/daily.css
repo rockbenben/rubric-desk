@@ -260,7 +260,7 @@ a[aria-disabled=true] { opacity: .5; pointer-events: none; }
 .mistake-answers { gap: 6px 18px; margin-bottom: 0; }
 .mistakes .gain { color: var(--success); }
 .mistakes .loss { color: var(--danger); }
-.criteria-review, .optimization-result { background: white; border: 1px solid var(--border); border-radius: 8px;
+.release-review, .criteria-review, .optimization-result { background: white; border: 1px solid var(--border); border-radius: 8px;
   margin: 12px 0; padding: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .criteria-review article { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 12px; }
 .criteria-review ul { padding-left: 20px; margin: 8px 0; }
@@ -268,3 +268,19 @@ a[aria-disabled=true] { opacity: .5; pointer-events: none; }
 .criteria-review input[type=number] { width: 96px; margin-left: 8px; }
 .optimization-result strong { color: var(--primary); }
 .optimization-result p { margin-bottom: 0; }
+.monitor-warning, .monitor-feedback { width: min(960px, 92%); margin: 14px auto; padding: 12px 16px; flex-wrap: wrap;
+  background: var(--primary-soft); color: var(--primary); font-size: 14px; border-radius: 10px; overflow-wrap: anywhere; }
+.monitor-warning { background: #fff4e7; color: #973b0c; border: 1px solid #fac698; }
+.monitor-warning .plain { color: inherit; }
+.template-grid .monitor-link { color: var(--primary); font-weight: 600; padding: 7px 0; flex-wrap: wrap; }
+.monitor-dialog { width: min(620px, 94%); }
+.monitor-dialog .desk-line { flex-wrap: wrap; }
+.monitor-dialog section, .monitor-footer { margin-top: 18px; }
+.monitor-dialog .input { width: 96px; }
+.monitor-dialog small { color: var(--text-muted); line-height: 1.6; }
+.monitor-dialog section b { color: var(--primary); font-size: 22px; }
+.monitor-dialog section .below-limit { color: var(--danger); }
+.monitor-table { max-height: 32vh; overflow: auto; margin-bottom: 8px; }
+.monitor-table table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.monitor-table th, .monitor-table td { text-align: left; padding: 9px; border-bottom: 1px solid var(--border); }
+.monitor-table thead th { position: sticky; top: 0; background: var(--bg); }

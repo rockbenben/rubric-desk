@@ -54,7 +54,21 @@ export interface Counts {
   invalid: number;
 }
 
-export type TemplateStats = Record<string, { gemini: Counts; mock: Counts }>;
+export interface ReleasePerformance {
+  number: number;
+  quick: Counts;
+  batch: Counts;
+  actual: Counts;
+}
+
+export interface ReleaseMonitor {
+  minimum: number;
+  head: number;
+  versions: ReleasePerformance[];
+  warning: boolean;
+}
+
+export type TemplateStats = Record<string, { gemini: Counts; mock: Counts; monitor?: ReleaseMonitor }>;
 
 export const emptyCounts = (): Counts => ({ total: 0, reviewed: 0, correct: 0, invalid: 0 });
 

@@ -40,6 +40,7 @@ export function quickRouter(db: WorkbenchDB) {
   router.post('/', async (req, res) => {
     try {
       const { text, image, template, mode } = req.body as QuickInput;
+      if (db.isCandidateInput(template.id, template.rules)) return res.status(409).json({ error: '候选版本尚未上线。' });
       const settings = db.getSettings();
       if (mode !== settings.adapterMode) throw new Error('引擎已切换，请刷新后重新确认。');
       if (mode === 'gemini' && !settings.geminiApiKey.trim()) throw new Error('请先在设置中填写 Gemini API Key。');
@@ -54,6 +55,7 @@ export function quickRouter(db: WorkbenchDB) {
         if (Buffer.byteLength(data, 'base64') > 5 * 1024 * 1024) throw new Error('图片不能超过 5 MB。');
         input.push({ type: 'image', mime_type: header.slice(5, -7), data });
       }
+      const templateVersion = db.sourceVersion(template.id, template.rules, template.updatedAt);
       const enabled = template.rules.filter(rule => rule.enabled);
       if (!enabled.length || enabled.length > MAX_QUESTIONS_PER_BATCH) throw new Error('请检查模板中的问题数量。');
       const id = uid('quick');
@@ -80,7 +82,7 @@ export function quickRouter(db: WorkbenchDB) {
         };
       });
       const record: QuickRecord = {
-        id, createdAt, mode, text, image, hasImage: Boolean(image), results, reviews: {},
+        id, createdAt, mode, templateVersion, text, image, hasImage: Boolean(image), results, reviews: {},
         template: { ...template, rules: enabled },
       };
       db.saveQuick(record);

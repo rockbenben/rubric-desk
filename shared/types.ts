@@ -118,7 +118,7 @@ export interface NoulCriteria {
 }
 
 export interface DecisionRule {
-  templateSource?: { id: string; key: string };
+  templateSource?: { id: string; key: string; version?: number };
   id: string;
   workspaceId: string;
   key: string; // strict ASCII ^[A-Za-z0-9_-]{1,64}$
@@ -284,7 +284,20 @@ export interface WorkspaceSummary {
   updatedAt: string;
 }
 
+export interface ReleaseReview {
+  base: number;
+  minimum: number;
+  mode: AdapterMode;
+  model: ModelId;
+  sets: string[];
+  published?: string;
+  blocked?: string;
+  correct?: number;
+  size?: number;
+}
+
 export interface SchemeVersion {
+  review?: ReleaseReview;
   number: number;
   at: string;
   reason: string;

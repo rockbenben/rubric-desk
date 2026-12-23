@@ -107,9 +107,13 @@ export function VersionHistory({ template, reload, close }: {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const head = versions[0]?.number;
+  const active = versions.find(v => !v.review || v.review.published)?.number;
+  const review = versions[0]?.review;
+  const candidate = (n: number) => versions.some(v => v.number === n && v.review && !v.review.published);
   function display(list: SchemeVersion[]) {
     setVersions(list);
-    setLeft((list[1] ?? list[0]).number);
+    const live = list.find(v => !v.review || v.review.published)!;
+    setLeft(live === list[0] ? (list[1] ?? live).number : live.number);
     setRight(list[0].number);
   }
   useEffect(() => {
@@ -128,6 +132,19 @@ export function VersionHistory({ template, reload, close }: {
     }).catch(e => { if (live) setError(e.message); });
     return () => { live = false; };
   }, [template.id, left, right, ranking]);
+
+  const publish = async () => {
+    if (!review || pending || review.blocked || review.published) return;
+    setPending(true); setError(''); setNotice('');
+    try {
+      await api.publishVersion(template.id, head);
+      display(await api.versions(template.id));
+      setRanking(false);
+      setNotice('V' + head + ' 已上线，后续快速判断和新应用的批量模板将使用此版本。');
+      await reload();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setPending(false); }
+  };
 
   const restore = async (number: number) => {
     setPending(true); setError(''); setNotice('');
@@ -153,6 +170,17 @@ export function VersionHistory({ template, reload, close }: {
         setNotice(''); setError(''); setRanking(true);
       }}>批量回测</button>
     </div>}
+    {review && !review.published && <section className="release-review">
+      <div className="desk-line">
+        <strong>上线审核 · 正式版 V{active} → 候选版 V{head}</strong>
+        <button className="btn btn-primary" disabled={pending || !!review.blocked} onClick={publish}>确认上线 V{head}</button>
+      </div>
+      <p>独立验证准确率 {review.size && review.correct !== undefined ?
+        Number((100 * review.correct / review.size).toFixed(3)) + '%（' + review.correct + '/' + review.size + '）' : '暂无完整成绩'}
+        {' · 门槛 '}{review.minimum}% · <b className={review.blocked ? 'loss' : 'gain'}>{review.blocked ?? '已达标，等待确认'}</b></p>
+      <small>{review.mode === 'mock' ? '本地模拟成绩仅用于验证流程，不能证明真实模型效果。' : review.model + ' · '}
+        确认前快速判断和批量处理继续使用 V{active}。</small>
+    </section>}
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {ranking ? <VersionRankingPanel template={template} versions={versions} pending={pending}
@@ -166,10 +194,10 @@ export function VersionHistory({ template, reload, close }: {
           <select className="select" aria-label={i ? '对比版本' : '基准版本'} disabled={pending} value={n}
             onChange={e => { setNotice(''); setError(''); (i ? setRight : setLeft)(Number(e.target.value)); }}>
             {versions.map(v => <option key={v.number} value={v.number}>
-              V{v.number}{v.number === head ? '（当前）' : ' · '}{v.reason} · {v.examples} 条示例 · {date(v.at)}
+              V{v.number}{v.number === active ? '（正式）' : candidate(v.number) ? '（候选）' : ' · '}{v.reason} · {v.examples} 条示例 · {date(v.at)}
             </option>)}
           </select>
-          {n === head ? <small>当前版本 V{head}</small> :
+          {n === active ? <small>当前正式版 V{active}</small> : candidate(n) ? <small>未上线</small> :
             <button className="plain" disabled={pending || !pair} onClick={() => restore(n)}>恢复 V{n}</button>}
         </div>)}
       </div>

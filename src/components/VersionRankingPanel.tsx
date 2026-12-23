@@ -26,12 +26,15 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
   const [fresh, setFresh] = useState(false);
   const session = useRef<AbortController | null>(null);
   const head = versions[0].number;
+  const active = versions.find(v => !v.review || v.review.published)!.number;
+  const candidate = (n: number) => versions.some(v => v.number === n && v.review && !v.review.published);
 
   useEffect(() => {
     let live = true;
     api.holdouts(template.id).then(list => {
       if (!live) return;
       const origin = template.rules.find(r => r.templateSource)?.templateSource?.id;
+      list = list.filter(s => s.purpose !== 'validation');
       setSets(list);
       const initial = list.find(s => s.templateId === template.id) ?? list.find(s => s.templateId === origin) ?? list[0];
       setIds(initial ? [initial.id] : []);
@@ -56,13 +59,15 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
   const size = plan?.sets.reduce((sum, set) => sum + set.size, 0) ?? 0;
   const multi = ids.length > 1;
   const bestSpread = Math.min(...(plan?.last?.rows.map(row => row.spread ?? Infinity) ?? []));
-  const total = selected.size * size;
-  const start = async (changes?: CriteriaChange[]) => {
+  const total = progress && saved ? 2 * (size + (plan?.validation.size ?? 0)) : selected.size * size;
+  const start = async (changes?: CriteriaChange[], minimum?: number) => {
     if (!plan || pending || (!changes && selected.size < 2)) return;
-    const numbers = changes ? [head, head + 1] : [...selected].sort((a, b) => a - b);
-    if (plan.mode === 'gemini' && !confirm('将使用 ' + plan.model + ' 对 ' + numbers.length + ' 个版本分别判断 ' + ids.length + ' 套共 ' +
-      size + ' 题，共 ' + numbers.length * size + ' 次判断。每版发送完整脱敏输入、历史规则及示例，含 ' +
-      plan.local + ' 道原模拟题和 ' + plan.attachments + ' 份原样附件。确认发送？')) return;
+    const numbers = changes ? [active, head + 1] : [...selected].sort((a, b) => a - b);
+    const validation = changes ? plan.validation : { size: 0, attachments: 0, local: 0 };
+    if (plan.mode === 'gemini' && !confirm('将使用 ' + plan.model + ' 对 ' + numbers.length + ' 个版本分别判断 ' +
+      size + ' 道测试题和 ' + validation.size + ' 道验证题，共 ' + numbers.length * (size + validation.size) +
+      ' 次判断。每版发送完整脱敏输入、规则及示例，含 ' + (plan.local + validation.local) + ' 道原模拟题和 ' +
+      (plan.attachments + validation.attachments) + ' 份原样附件。确认发送？')) return;
     const controller = new AbortController();
     session.current = controller;
     setSaved(undefined);
@@ -76,7 +81,7 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
           setSelected(new Set(numbers));
         }
         if ('ranking' in event) finished = true;
-      }, changes ? { confirmed: true, rankingAt: plan.last!.at, changes } : undefined);
+      }, changes ? { confirmed: true, minimum, rankingAt: plan.last!.at, changes } : undefined);
     } catch (e) {
       setError(controller.signal.aborted ? '已停止，本次成绩未保存。' : e instanceof Error ? e.message : String(e));
     } finally {
@@ -99,9 +104,10 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
 
   const eligible = versions.filter(v => !plan?.blocked[v.number]);
   return <div className="ranking">
-    {saved && <p role="status">已创建 V{saved}，原版本仍可恢复。</p>}
+    {saved && <p role="status">已创建候选版 V{saved}。上线审核见窗口顶部。</p>}
     {error && <p role="alert">{error}</p>}
     {sets?.length === 0 && <p>暂无独立测试集。请先在模板库中打开「独立测试集」，保存已复核的题目。</p>}
+    {plan && plan.validation.size > 0 && <small>另有 {plan.validation.sets.length} 套独立验证集，共 {plan.validation.size} 题，仅在确认优化后自动验收。</small>}
     {!!sets?.length && <>
       <div className="desk-line test-actions">
         <strong>独立测试集 · 已选 {ids.length} 套{plan && '，共 ' + size + ' 题'}</strong>
@@ -134,7 +140,7 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
               if (e.target.checked) next.add(v.number); else next.delete(v.number);
               setSelected(next); setFresh(false);
             }}/>
-          <b>V{v.number}{v.number === head && '（当前）'}</b>
+          <b>V{v.number}{v.number === active ? '（正式）' : candidate(v.number) ? '（候选）' : ''}</b>
           <span>{v.reason} · {v.examples} 条示例</span><small>{date(v.at)}</small>
           {plan.blocked[v.number] && <small className="loss">{plan.blocked[v.number]}</small>}
         </label>)}
@@ -159,7 +165,7 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
           <b>第 {row.rank} 名</b><span>V{row.number} · {versions.find(v => v.number === row.number)?.reason}</span>
           <span>{row.correct}/{size} 正确</span>
           <strong>{percent(row.correct / size)}%</strong>
-          {row.number === head ? <small>当前版本</small> : row.rank === 1 &&
+          {row.number === active ? <small>当前正式版</small> : candidate(row.number) ? <small>候选版 · 未上线</small> : row.rank === 1 &&
             <button className="btn btn-primary" disabled={pending || !!plan.blocked[row.number]}
               onClick={() => restore(row.number)}>{multi ? '恢复综合最佳' : '恢复最佳'} V{row.number}</button>}
           {multi && row.bySet && row.minimum !== undefined && row.spread !== undefined && <div className="rank-detail">
@@ -171,7 +177,7 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
           </div>}
         </div>)}
         <small>同分并列。恢复会将该版本的模板信息、字段、规则和示例保存为新版本，保留原历史。</small>
-        {head === plan.head && <CriteriaReview key={plan.last.at + '-' + head} plan={plan} pending={pending}
+        {head === plan.head && active === plan.active && <CriteriaReview key={plan.last.at + '-' + head} plan={plan} pending={pending}
           size={size} onApprove={start}/>}
         <RankingMistakes key={plan.last.at} ranking={plan.last} sets={plan.sets}/>
       </section>}

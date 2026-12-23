@@ -1,4 +1,5 @@
 import { conflicts, reservedMessage } from './engine/holdout.js';
+import { resolveModelId } from './adapters/geminiDecision.js';
 import { backtestRouter } from './backtest.js';
 import { templateStats } from './templateStats.js';
 import { desktopSession } from './desktop.js';
@@ -457,6 +458,7 @@ export async function createApp(dbPath?: string) {
   app.post('/api/workspaces/:id/apply-scheme', (req, res) => {
     const ws = db.getWorkspace(req.params.id);
     if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    if (db.isCandidateInput(req.body?.id, req.body?.rules)) return res.status(409).json({ error: '候选版本尚未上线。' });
     const scheme = req.body as Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>;
     const replaceExisting = Boolean(req.body?.replaceExisting);
     if (replaceExisting) {
@@ -465,8 +467,9 @@ export async function createApp(dbPath?: string) {
       }
     }
     const templateId = req.body.id;
+    const version = db.sourceVersion(templateId, scheme.rules, req.body.updatedAt);
     const createdRules = (scheme.rules || []).map(r => db.createRule(ws.id, r,
-      typeof templateId === 'string' ? { id: templateId, key: r.key } : undefined));
+      typeof templateId === 'string' ? { id: templateId, key: r.key, version } : undefined));
     if (Array.isArray(scheme.selectedFields) && scheme.selectedFields.length > 0) {
       db.updateWorkspace(ws.id, {
         cloudConfig: { ...ws.cloudConfig, selectedFields: scheme.selectedFields },
@@ -604,14 +607,56 @@ export async function createApp(dbPath?: string) {
   });
 
   // --- Reusable Schemes ---
-  app.get('/api/template-stats', (_req, res) => res.json(templateStats(db)));
+  app.get('/api/template-stats', (_req, res) => res.set('Cache-Control', 'no-store').json(templateStats(db)));
+
+  app.put('/api/schemes/:id/warning', (req, res) => {
+    const minimum = req.body?.minimum;
+    if (!Number.isFinite(minimum) || minimum < 0 || minimum > 100) {
+      return res.status(400).json({ error: '预警门槛须为 0 至 100 之间的百分数。' });
+    }
+    if (!db.versionHead(req.params.id)) return res.status(404).json({ error: '模板不存在。' });
+    db.setWarningThreshold(req.params.id, minimum);
+    return res.json({ minimum });
+  });
 
   app.get('/api/schemes', (_req, res) => {
     res.json({ schemes: db.listSchemes() });
   });
 
+  function reviewedVersions(id: string) {
+    const versions = db.listVersions(id);
+    const settings = db.getSettings();
+    const sets = db.listHoldouts().filter(s => s.templateId === id && s.purpose === 'validation');
+    for (const version of versions) {
+      const review = version.review;
+      if (!review || review.published) continue;
+      if (version !== versions[0]) review.blocked = '已有更新版本';
+      else if (!review.sets.length) review.blocked = '无独立验证集';
+      else if (!review.size || review.correct === undefined) review.blocked = '验证未完成';
+      else if (sets.length !== review.sets.length || sets.some(s => !review.sets.includes(s.id))) {
+        review.blocked = '验证集已变化或不兼容，请重新优化';
+      } else if (review.mode !== settings.adapterMode || review.model !== resolveModelId(settings.model)) {
+        review.blocked = '当前引擎或模型与验收时不一致';
+      } else if (100 * review.correct / review.size < review.minimum) review.blocked = '未达到上线门槛';
+      else if (conflicts(db.holdoutGuards(), db.versionSnapshot(id, version.number)!.rules.flatMap(r => r.examples))) {
+        review.blocked = '示例与留出材料重合';
+      }
+    }
+    return versions;
+  }
+
+  app.post('/api/schemes/:id/versions/:number/publish', (req, res) => {
+    const { id } = req.params;
+    const number = Number(req.params.number);
+    const review = reviewedVersions(id).find(v => v.number === number)?.review;
+    if (req.body?.confirmed !== true || !review || review.published || review.blocked || !db.publishCandidate(id, number)) {
+      return res.status(409).json({ error: review?.blocked ?? '无法上线，请刷新后检查审核状态。' });
+    }
+    return res.json({ number });
+  });
+
   app.get('/api/schemes/:id/versions', (req, res) => {
-    const versions = db.listVersions(req.params.id);
+    const versions = reviewedVersions(req.params.id);
     if (!versions.length) return res.status(404).json({ error: '模板不存在或已删除。' });
     return res.set('Cache-Control', 'no-store').json(versions);
   });
@@ -629,16 +674,25 @@ export async function createApp(dbPath?: string) {
     const detail = db.versionDetail(id, number);
     if (!current || !detail) return res.status(404).json({ error: '找不到该模板版本。' });
     const head = db.versionHead(id);
+    if (req.body?.rollbackFrom !== undefined) {
+      const [active, previous] = db.listVersions(id).filter(v => !v.review || v.review.published);
+      if (active?.number !== req.body.rollbackFrom || previous?.number !== number) {
+        return res.status(409).json({ error: '正式版本已变化，请刷新后再回退。' });
+      }
+    }
+    const review = db.versionReview(id, number);
+    if (review && !review.published) return res.status(409).json({ error: '候选版本须通过上线审核。' });
     if (head !== req.body?.head || head === number) {
       return res.status(409).json({ error: '当前版本已变化，请重新打开版本历史。' });
     }
     if (conflicts(db.holdoutGuards(), detail.template.rules.flatMap(r => r.examples))) {
       return res.status(409).json({ error: '历史示例与现有独立测试集重合，已保留当前模板。' });
     }
-    return res.json(db.saveScheme(detail.template, current, '恢复自 V' + number));
+    return res.json(db.saveScheme(detail.template, current, (req.body?.rollbackFrom ? '监控回退至 V' : '恢复自 V') + number));
   });
 
   app.post('/api/schemes', (req, res) => {
+    if (db.isCandidateInput(req.body?.editId, req.body?.rules)) return res.status(409).json({ error: '候选版本须通过上线审核。' });
     const previous = req.body?.editId ? db.listSchemes().find(s => s.id === req.body.editId) : undefined;
     if (req.body?.editId && !previous) return res.status(404).json({ error: '模板已删除' });
     if (previous && req.body.updatedAt && previous.updatedAt !== req.body.updatedAt) {

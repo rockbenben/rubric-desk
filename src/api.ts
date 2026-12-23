@@ -1,4 +1,4 @@
-import type { CriteriaApproval, HoldoutInfo, RankingPlan, RankingEvent, TestEvent, TestPlan } from '../shared/backtest';
+import type { ValidationScore, CriteriaApproval, HoldoutInfo, RankingPlan, RankingEvent, TestEvent, TestPlan } from '../shared/backtest';
 import type { ExamplePool, TemplateStats } from '../shared/learning';
 import type { QuickInput, QuickRecord } from '../shared/quick';
 import type {
@@ -246,8 +246,10 @@ export const api = {
       method: 'POST', body: JSON.stringify({ batchId, exampleId }),
     }),
   holdouts: (id: string) => request<HoldoutInfo[]>(`/api/backtests/${id}/sets`),
-  createHoldout: (id: string, revision: string, ids: string[], name: string) =>
-    request<HoldoutInfo>(`/api/backtests/${id}/sets`, { method: 'POST', body: JSON.stringify({ revision, ids, name }) }),
+  validationScores: (id: string, setId: string) =>
+    request<ValidationScore[]>(`/api/backtests/${id}/sets/${setId}/validation`),
+  createHoldout: (id: string, revision: string, ids: string[], name: string, purpose: HoldoutInfo['purpose'] = 'test') =>
+    request<HoldoutInfo>(`/api/backtests/${id}/sets`, { method: 'POST', body: JSON.stringify({ revision, ids, name, purpose }) }),
   deleteHoldout: (id: string, setId: string) =>
     request(`/api/backtests/${id}/sets/${setId}`, { method: 'DELETE' }),
   runBacktest: async (id: string, plan: TestPlan, ids: string[], signal: AbortSignal, emit: (event: TestEvent) => void,
@@ -268,12 +270,20 @@ export const api = {
     });
     await readEvents(response, emit);
   },
+  saveWarning: (id: string, minimum: number) =>
+    request<{ minimum: number }>(`/api/schemes/${id}/warning`, {
+      method: 'PUT', body: JSON.stringify({ minimum }),
+    }),
   templateStats: () => request<TemplateStats>('/api/template-stats'),
   versions: (id: string) => request<SchemeVersion[]>(`/api/schemes/${id}/versions`),
   versionDetail: (id: string, number: number) => request<VersionDetail>(`/api/schemes/${id}/versions/${number}`),
-  restoreVersion: (id: string, number: number, head: number) =>
+  publishVersion: (id: string, number: number) =>
+    request<{ number: number }>(`/api/schemes/${id}/versions/${number}/publish`, {
+      method: 'POST', body: JSON.stringify({ confirmed: true }),
+    }),
+  restoreVersion: (id: string, number: number, head: number, rollbackFrom?: number) =>
     request<ProcessingScheme>(`/api/schemes/${id}/versions/${number}/restore`, {
-      method: 'POST', body: JSON.stringify({ head }),
+      method: 'POST', body: JSON.stringify({ head, rollbackFrom }),
     }),
   listSchemes: () => request<{ schemes: ProcessingScheme[] }>('/api/schemes'),
   saveScheme: (scheme: Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>, editId?: string) =>

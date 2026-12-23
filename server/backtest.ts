@@ -102,7 +102,7 @@ export function backtestRouter(db: WorkbenchDB) {
   router.post('/:id/sets/:setId/restore', (req, res) => {
     if (running) return res.status(409).json({ error: '请等待回测结束。' });
     const template = db.listSchemes().find(t => t.id === req.params.id);
-    const info = db.listHoldouts().find(s => s.id === req.params.setId);
+    const info = db.listHoldouts().find(s => s.id === req.params.setId && s.purpose !== 'validation');
     if (!template || !info) return res.status(404).json({ error: '找不到个人模板或测试集。' });
     const { plan } = fixedPlan(db, template, info);
     const best = db.bestVersion(info.id, template, plan);
@@ -123,15 +123,15 @@ export function backtestRouter(db: WorkbenchDB) {
     const ids = setId.split(',');
     const chosen = new Set(ids);
     if (chosen.size !== ids.length || chosen.has('')) return res.status(400).json({ error: '请选择不同的测试集。' });
-    const sets = db.listHoldouts().filter(s => chosen.has(s.id));
+    const sets = db.listHoldouts().filter(s => chosen.has(s.id) && s.purpose !== 'validation');
     const prepared = sets.length === ids.length && rankingPlan(db, id, sets);
     if (!prepared) return res.status(404).json({ error: '模板或测试集不可用。' });
-    const { plan, key, groups, settings, guards } = prepared;
+    const { plan, key, groups, settings, guards, validationGroups } = prepared;
     if (req.method === 'GET') return res.set('Cache-Control', 'no-store').json(plan);
-    if (req.body?.revision !== plan.revision) return res.status(409).json({ error: '模板或引擎已变化，请重新打开批量回测。' });
+    if (req.body?.revision !== plan.revision) return res.status(409).json({ error: '模板、验证集或引擎已变化，请重新打开批量回测。' });
     const { approval } = req.body;
     const head = plan.head;
-    const numbers: number[] = approval !== undefined ? [head, head + 1] :
+    const numbers: number[] = approval !== undefined ? [plan.active, head + 1] :
       Array.isArray(req.body.numbers) ? req.body.numbers : [];
     if (approval === undefined && (numbers.length < 2 || numbers.length > head || new Set(numbers).size !== numbers.length ||
         numbers.some(n => !Number.isInteger(n) || n < 1 || n > head || plan.blocked[n]))) {
@@ -143,10 +143,16 @@ export function backtestRouter(db: WorkbenchDB) {
     if (approval !== undefined) {
       if (approval?.confirmed !== true) return res.status(400).json({ error: '需要确认修改内容。' });
       if (!plan.last || approval.rankingAt !== plan.last.at) return res.status(409).json({ error: '排名已更新，请重新查看建议。' });
-      const previous = db.versionSnapshot(id, head)!;
+      const minimum = approval.minimum === undefined ? plan.minimum : approval.minimum;
+      if (!Number.isFinite(minimum) || minimum < 0 || minimum > 100) {
+        return res.status(400).json({ error: '上线门槛须为 0 到 100 之间的百分数。' });
+      }
+      const previous = db.versionSnapshot(id, plan.active)!;
       const rules = applyCriteria(previous, plan.suggestions, approval.changes);
       if (!rules) return res.status(400).json({ error: '请选择有效且有变化的判断标准。' });
-      db.saveScheme({ ...previous, rules }, previous, '优化判断标准 · 基于 V' + head);
+      db.stageCandidate({ ...previous, rules }, {
+        base: plan.active, minimum, mode: plan.mode, model: plan.model, sets: validationGroups.map(g => g.set.id),
+      });
     }
     running = true;
     const controller = new AbortController();
@@ -159,28 +165,36 @@ export function backtestRouter(db: WorkbenchDB) {
       const adapter = createAdapter(settings);
       const limiter = quotaLimiter(db, plan);
       const entries = [];
+      const evaluations = approval ? [...groups, ...validationGroups] : groups;
       let completed = 0;
       for (const number of numbers) {
         const template = db.versionSnapshot(id, number);
         if (!template) throw new Error('模板已删除，本次排名未保存。');
         const runs = [];
-        for (const { set, cases } of groups) {
+        const validation = new Map<string, number>();
+        for (const { set, cases } of evaluations) {
           const { pairs, blocked } = matchCases(template, set, cases, guards);
           if (blocked || pairs.length !== set.size) throw new Error('版本无法完整回测。');
           const results = await runPairs(db, { ...plan, holdout: set }, pairs, adapter, controller.signal,
-            () => emit({ version: number, setName: set.name, completed: ++completed }), limiter);
+            () => emit({ version: number, setName: (set.purpose === 'validation' ? '独立验证 · ' : '') + set.name, completed: ++completed }), limiter);
           controller.signal.throwIfAborted();
           const examples = [...new Set(pairs.map(p => p.rule))].flatMap(r => r.examples).filter(personal).length;
           const run = report({ ...plan, samples: cases.map(c => c.sample), examples }, template, results);
-          runs.push({ set, run });
+          if (set.purpose === 'validation') validation.set(set.id, run.correct);
+          else runs.push({ set, run });
         }
-        entries.push({ template, number, runs });
+        entries.push({ template, number, runs, validation });
       }
       const current = db.getSettings();
       if (db.versionHead(id) !== (approval ? head + 1 : head) || current.adapterMode !== plan.mode || resolveModelId(current.model) !== plan.model) {
         throw new Error('模板或模型发生变化，未保存本次排名。');
       }
-      emit({ ranking: db.saveRanking(key, entries, rankingMistakes(groups, entries), approval ? head : undefined) });
+      const [before, after] = entries;
+      const scores = approval ? validationGroups.map(({ set }) => ({
+        setId: set.id, name: set.name, size: set.size, base: plan.active, target: head + 1, mode: plan.mode, model: plan.model,
+        before: before.validation.get(set.id)!, after: after.validation.get(set.id)!,
+      })) : [];
+      emit({ ranking: db.saveRanking(key, entries, rankingMistakes(groups, entries), approval ? plan.active : undefined, scores) });
     } catch (err) {
       if (!controller.signal.aborted) emit({ error: err instanceof Error ? err.message : '批量回测失败。' });
     } finally {
@@ -190,7 +204,13 @@ export function backtestRouter(db: WorkbenchDB) {
   });
 
   router.get('/:id/sets', (_req, res) => res.json(db.listHoldouts()));
+  router.get('/:id/sets/:setId/validation', (req, res) => {
+    const set = db.listHoldouts().find(s => s.id === req.params.setId && s.purpose === 'validation' && s.templateId === req.params.id);
+    if (!set) return res.sendStatus(404);
+    res.set('Cache-Control', 'no-store').json(db.validationScores(set.templateId, set.id));
+  });
   router.post('/:id/sets', (req, res) => {
+    if (running) return res.status(409).json({ error: '回测期间无法新建题集。' });
     const template = find(req.params.id);
     if (!template) return res.status(404).json({ error: '模板已删除。' });
     const name = String(req.body?.name ?? '').trim();
@@ -201,7 +221,12 @@ export function backtestRouter(db: WorkbenchDB) {
     if (!name || !cases.length || cases.length !== ids.size) return res.status(400).json({ error: '请填写名称并选择有效题目。' });
     const materials = new Set(cases.map(c => c.sample.materialGroup)).size;
     const poolSize = new Set(plan.samples.map(s => s.materialGroup)).size;
-    const info = { materials, poolSize, id: uid('set'), name, createdAt: new Date().toISOString(), size: cases.length,
+    const purpose = req.body?.purpose ?? 'test';
+    if (purpose !== 'test' && purpose !== 'validation') return res.status(400).json({ error: '题集用途无效。' });
+    if (purpose === 'validation' && !db.versionHead(template.id)) {
+      return res.status(400).json({ error: '请在个人模板中创建独立验证集。' });
+    }
+    const info = { purpose, materials, poolSize, id: uid('set'), name, createdAt: new Date().toISOString(), size: cases.length,
       templateId: template.id, templateName: template.name };
     db.addHoldout(info, cases);
     return res.status(201).json(info);
@@ -215,6 +240,7 @@ export function backtestRouter(db: WorkbenchDB) {
     const template = find(req.params.id);
     if (!template) return res.status(404).json({ error: '模板已删除。' });
     const info = db.listHoldouts().find(s => s.id === req.query.set);
+    if (info?.purpose === 'validation') return res.status(403).json({ error: '验证集只用于优化后的独立验收。' });
     if (req.query.set && !info) return res.status(404).json({ error: '测试集已删除。' });
     res.set('Cache-Control', 'no-store').json(info ? fixedPlan(db, template, info).plan :
       prepareBacktest(db, template, req.query.pool === '1').plan);
@@ -226,13 +252,14 @@ export function backtestRouter(db: WorkbenchDB) {
     let prepared;
     try {
       const info = db.listHoldouts().find(s => s.id === req.body?.setId);
+      if (info?.purpose === 'validation') return res.status(403).json({ error: '验证集只用于优化后的独立验收。' });
       if (req.body?.setId && !info) return res.status(404).json({ error: '测试集已删除。' });
       prepared = info ? fixedPlan(db, template, info) : prepareBacktest(db, template);
     } catch {
       return res.status(400).json({ error: '无法还原回测材料，请检查模板及历史记录。' });
     }
     const { plan, pairs } = prepared;
-    if (req.body?.revision !== plan.revision) return res.status(409).json({ error: '材料、模板或引擎已变化，请重新打开回测。' });
+    if (req.body?.revision !== plan.revision) return res.status(409).json({ error: '材料、模板、验证集或引擎已变化，请重新打开回测。' });
     const ids = new Set(Array.isArray(req.body.ids) ? req.body.ids : []);
     const chosen = pairs.filter(p => ids.has(p.sample.id));
     if (!chosen.length || chosen.length !== ids.size) return res.status(400).json({ error: '请选择有效的回测题目。' });

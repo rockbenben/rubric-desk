@@ -6,6 +6,7 @@ import { presets, question, type QuickRecord, type Template } from '../../shared
 import { api } from '../api';
 import type { Capture } from '../../shared/capture';
 import { DesktopShortcuts } from './DesktopShortcuts';
+import { accuracy, MonitorButton, MonitorDialog } from './ReleaseMonitor';
 import { VersionHistory } from './VersionHistory';
 import { Holdouts } from './Holdouts';
 import { Backtest } from './Backtest';
@@ -48,6 +49,9 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
   const [versions, setVersions] = useState<ProcessingScheme>();
   const [holdouts, setHoldouts] = useState<ProcessingScheme>();
   const [backtest, setBacktest] = useState<ProcessingScheme>();
+  const [monitorId, setMonitorId] = useState('');
+  const [rollingBack, setRollingBack] = useState(false);
+  const [feedback, setFeedback] = useState('');
   const [stats, setStats] = useState<TemplateStats>();
   const [history, setHistory] = useState<QuickRecord[]>([]);
   const [record, setRecord] = useState<QuickRecord>();
@@ -66,12 +70,14 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
   const showError = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
   useEffect(() => { api.history().then(setHistory).catch(showError); }, []);
   useEffect(() => {
-    if (!library) return;
     let current = true;
-    setStats(undefined);
-    api.templateStats().then(data => { if (current) setStats(data); }).catch(showError);
-    return () => { current = false; };
-  }, [library, history]);
+    const refresh = () => api.templateStats().then(data => {
+      if (current) setStats(data);
+    }).catch(e => { if (current) showError(e); });
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => { current = false; window.removeEventListener('focus', refresh); };
+  }, [page, history, schemes]);
   useEffect(() => { setSearch(''); }, [page]);
   const useTemplate = (id: string) => {
     if (record) {
@@ -152,7 +158,7 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
     });
   };
   const receive = (capture: Capture) => {
-    if (busy || editor || versions || holdouts || backtest || pending || document.querySelector('.modal-backdrop') || (!record && (text || image))) {
+    if (busy || monitorId || editor || versions || holdouts || backtest || pending || document.querySelector('.modal-backdrop') || (!record && (text || image))) {
       setPending(capture);
       if (!editor && !versions && !holdouts && !backtest) {
         navigate('quick');
@@ -162,7 +168,39 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
       applyCapture(capture);
     }
   };
-  return <main className="daily" hidden={page === 'batch'}>
+  const monitored = schemes.find(s => s.id === monitorId);
+  const monitor = stats?.[monitorId]?.monitor;
+  const rollback = async (template: ProcessingScheme) => {
+    const data = stats?.[template.id]?.monitor;
+    if (!data || rollingBack || !data.versions[1]) return;
+    setRollingBack(true); setFeedback('');
+    try {
+      const [active, previous] = data.versions;
+      await api.restoreVersion(template.id, previous.number, data.head, active.number);
+      await reload();
+      setFeedback('「' + template.name + '」已回退到 V' + previous.number + '，另存为正式版 V' + (data.head + 1) + '。');
+    } finally { setRollingBack(false); }
+  };
+  return <>
+    {schemes.map(t => {
+      const data = stats?.[t.id]?.monitor;
+      if (!data?.warning) return null;
+      const [current, previous] = data.versions;
+      return <div role="alert" className="desk-line monitor-warning" key={t.id}>
+        <span><b>准确率预警 · {t.name} V{current.number}</b>　{accuracy(current.actual)}（{current.actual.correct}/{current.actual.reviewed}）
+          低于 {data.minimum}%</span>
+        <div className="desk-line">
+          <button className="plain" onClick={() => setMonitorId(t.id)}>查看监控</button>
+          {previous && <button className="btn" disabled={rollingBack || busy}
+            onClick={() => rollback(t).catch(e => setFeedback(e.message))}>回退到 V{previous.number}</button>}
+        </div>
+      </div>;
+    })}
+    {feedback && <div className="desk-line monitor-feedback" role="status">{feedback}
+      <button className="plain" aria-label="关闭提示" onClick={() => setFeedback('')}><X size={16}/></button></div>}
+    {monitor && monitored && <MonitorDialog id={monitorId} name={monitored.name} monitor={monitor}
+      reload={reload} close={() => setMonitorId('')} pending={rollingBack} rollback={() => rollback(monitored)}/>}
+    <main className="daily" hidden={page === 'batch'}>
     <div className="desk-line daily-title">
       <h1>{library ? '判断模板库' : quick ? record ? '判断结果' : '快速判断' : '判断历史'}</h1>
       {library ? <button className="btn btn-primary" onClick={() => setEditor({ value: blank })}><Plus size={16}/>新建模板</button>
@@ -267,7 +305,8 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
             }}><Star size={16} fill={starred ? 'currentColor' : 'none'}/></button>
             {library && <div className="template-stats">
               {stats ? <>
-                <Rate counts={stats[t.id]?.gemini} label="实测准确率"/>
+                {stats[t.id]?.monitor && <MonitorButton monitor={stats[t.id].monitor!} open={() => setMonitorId(t.id)}/>}
+                <Rate counts={stats[t.id]?.gemini} label={index < 0 ? '历版实测准确率' : '实测准确率'}/>
                 {Boolean(stats[t.id]?.mock.total) && <Rate counts={stats[t.id].mock} label="模拟一致率"/>}
               </> : <small>正在读取统计…</small>}
               <small>示例 {t.rules.reduce((n, rule) => n + rule.examples.length, 0)} 条</small>
@@ -321,5 +360,5 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
       if (quick) useTemplate(saved.id);
       else { setFilter('我的'); setSearch(''); }
     }}/>}
-  </main>;
+  </main></>;
 }

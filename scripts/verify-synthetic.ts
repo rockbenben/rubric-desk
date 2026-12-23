@@ -1219,9 +1219,111 @@ async function main() {
     assert.equal(resultPlan.last?.optimizedFrom, sourceVersion);
     assert.deepEqual(resultPlan.last?.rows.map(r => [r.number, r.correct]), [[sourceVersion + 1, 3], [sourceVersion, 2]]);
     assert.deepEqual(byNumber(sourceVersion).template.rules, initialRules);
-    assert.deepEqual(loaded().rules, initialRules.map((rule, i) => i ? rule :
+    const publish = (number: number, confirmed = true) => call(versionsPath + '/' + number + '/publish', { confirmed });
+    assert.deepEqual(loaded().rules, initialRules);
+    assert.equal(resultPlan.active, sourceVersion);
+    assert.equal((await publish(sourceVersion + 1)).status, 409);
+    assert.equal((await restoreHistory(sourceVersion + 1, sourceVersion + 1)).status, 409);
+    assert.deepEqual(byNumber(sourceVersion + 1).template.rules, initialRules.map((rule, i) => i ? rule :
       { ...rule, instructions: proposed.instructions, noulThreshold: 1 }));
     assert.equal((await approve(approval)).status, 409);
+    assert.equal(resultPlan.last?.validation, undefined);
+    console.log('31. Keeping final validation separate from optimization, ranking and training...');
+    const freshRow = await review('distant glacier peaks', '是', loaded());
+    const freshId = freshRow.results[0].id;
+    const poolPlan = await readPlan(mixedPath + '?pool=1');
+    const reserve = (ids: string[]) => call(mixedPath + '/sets', {
+      purpose: 'validation', ids, name: '最终验收', revision: poolPlan.revision,
+    });
+    assert.equal((await reserve([tests[0]])).status, 400);
+    const reservedValidation = await reserve([freshId]);
+    assert.equal(reservedValidation.status, 201);
+    const validationId = (await reservedValidation.json() as { id: string }).id;
+    const validationPath = mixedPath + '/sets/' + validationId + '/validation';
+    assert.equal((await call(mixedPath + '?set=' + validationId)).status, 403);
+    assert.equal((await call(mixedPath, { setId: validationId })).status, 403);
+    assert.equal((await call(combined([mixedSet.id, validationId]))).status, 404);
+    assert.equal((await call(pathMulti, { numbers: [1, 2], revision: resultPlan.revision })).status, 409);
+    assert.ok(!(await readPlan(mixedPath + '?pool=1')).samples.some(s => s.id === freshId));
+    assert.ok((await restoreHistory(1, sourceVersion + 1)).ok);
+    const validationBase = sourceVersion + 2;
+    const plainPlan = await multiPreview();
+    assert.equal(plainPlan.validation.size, 1);
+    const plainRun = await call(pathMulti, { numbers: [1, validationBase], revision: plainPlan.revision });
+    assert.equal((await plainRun.text()).trim().split('\n').length, 9);
+    assert.deepEqual(await (await call(validationPath)).json(), []);
+    const trial = await multiPreview();
+    assert.ok(!JSON.stringify(trial).includes('distant glacier'));
+    for (const minimum of [-1, 101, '80', null]) {
+      assert.equal((await call(pathMulti, { revision: trial.revision, approval: {
+        confirmed: true, rankingAt: trial.last!.at, minimum, changes: [proposed],
+      } })).status, 400);
+    }
+    const accepted = await call(pathMulti, { revision: trial.revision, approval: {
+      confirmed: true, rankingAt: trial.last!.at, changes: [{ key: trial.suggestions[0].key,
+        instructions: trial.suggestions[0].instructions, threshold: 0 }],
+    } });
+    const acceptedText = await accepted.text();
+    assert.equal(acceptedText.trim().split('\n').length, 12);
+    assert.ok(!acceptedText.includes(freshId));
+    const validated = await multiPreview();
+    const check = validated.last!.validation![0];
+    assert.deepEqual([check.base, check.size, check.before, check.after], [validationBase, 1, 0, 1]);
+    assert.deepEqual(validated.last!.rows.map(r => r.correct), [3, 1]);
+    assert.deepEqual(await (await call(validationPath)).json(), [check]);
+    assert.equal(local.holdoutRuns(validationId).length, 0);
+    assert.ok(!JSON.stringify(validated).includes('distant glacier'));
+    console.log('32. Gating daily and batch use on independent validation and explicit publication...');
+    const firstCandidate = validationBase + 1;
+    assert.equal(validated.active, validationBase);
+    assert.equal(validated.minimum, 90);
+    const dailyInput = (n: number) => call('quick', { template: byNumber(n).template, text: 'status question', mode: 'mock' });
+    const batchInput = (n: number) => call('workspaces/' + batch.id + '/apply-scheme', byNumber(n).template);
+    assert.equal((await dailyInput(firstCandidate)).status, 409);
+    assert.equal((await batchInput(firstCandidate)).status, 409);
+    assert.equal((await publish(firstCandidate, false)).status, 409);
+    local.saveSettings({ adapterMode: 'gemini' });
+    assert.equal((await publish(firstCandidate)).status, 409);
+    local.saveSettings({ adapterMode: 'mock' });
+    const another = await review('indigo textile design', '否', loaded());
+    const newValidation = await call(mixedPath + '/sets', { purpose: 'validation', ids: [another.results[0].id],
+      name: '额外验收', revision: (await readPlan(mixedPath + '?pool=1')).revision });
+    assert.equal(newValidation.status, 201);
+    const secondValidationId = (await newValidation.json() as { id: string }).id;
+    assert.equal((await publish(firstCandidate)).status, 409);
+    const attemptRelease = async (minimum: number) => {
+      const latest = await multiPreview();
+      await (await call(pathMulti, { numbers: [1, validationBase], revision: latest.revision })).text();
+      const refreshed = await multiPreview();
+      const response = await call(pathMulti, { revision: refreshed.revision, approval: {
+        confirmed: true, rankingAt: refreshed.last!.at, minimum, changes: [{ key: trial.suggestions[0].key,
+          instructions: trial.suggestions[0].instructions + ' Revision ' + minimum, threshold: 0 }],
+      } });
+      assert.equal(response.status, 200);
+      await response.text();
+      return multiPreview();
+    };
+    const missed = await attemptRelease(50.01);
+    assert.equal(missed.active, validationBase);
+    assert.equal(missed.last!.optimizedTo, validationBase + 2);
+    assert.equal((await publish(missed.head)).status, 409);
+    assert.equal((await restoreHistory(firstCandidate, missed.head)).status, 409);
+    const passed = await attemptRelease(50);
+    assert.equal(passed.active, validationBase);
+    assert.equal(passed.minimum, 50);
+    assert.equal(passed.last!.validation!.length, 2);
+    assert.deepEqual(loaded().rules, byNumber(validationBase).template.rules);
+    assert.equal((await publish(missed.head)).status, 409);
+    assert.equal((await publish(passed.head)).status, 200);
+    assert.equal((await publish(passed.head)).status, 409);
+    assert.equal((await multiPreview()).active, passed.head);
+    assert.deepEqual(loaded().rules, byNumber(passed.head).template.rules);
+    assert.ok((await dailyInput(passed.head)).ok);
+    assert.ok((await batchInput(passed.head)).ok);
+    local.deleteHoldout(secondValidationId);
+    local.deleteHoldout(validationId);
+    assert.equal((await multiPreview()).last?.validation, undefined);
+    assert.deepEqual(local.validationScores(mixed.id, validationId), []);
     local.deleteHoldout(extraSet.id);
     assert.equal(local.lastRanking(mixed.id, group.sort().join(','), ready.mode, ready.model), undefined);
     assert.deepEqual((await previewVersions()).last, final.ranking);
@@ -1229,6 +1331,57 @@ async function main() {
     assert.equal(local.lastRanking(mixed.id, mixedSet.id, ready.mode, ready.model), undefined);
     assert.equal(local.bestVersion(mixedSet.id, mixed, gained), undefined);
     assert.equal(byNumber(2).scores.length, 0);
+    console.log('33. Monitoring real reviews by deployed version and rolling back past candidates...');
+    const monitor = async () => (await (await call('template-stats')).json() as TemplateStats)[mixed.id].monitor!;
+    const baseline = await monitor();
+    assert.equal(baseline.versions[0].number, passed.head);
+    assert.equal(baseline.versions[1].number, validationBase);
+    assert.equal(baseline.minimum, 90);
+    assert.equal(baseline.warning, false);
+    assert.equal(baseline.versions[0].actual.total, 0);
+    const deployed = await (await dailyInput(passed.head)).json() as QuickRecord;
+    assert.equal(deployed.templateVersion, passed.head);
+    const real = { ...deployed, mode: 'gemini' as const, results: deployed.results.map(r => ({ ...r, model: 'gemini-decision-2' })) };
+    local.saveQuick(real);
+    const revise = (verdict: string) => call('quick/' + real.id, { ruleId: real.results[0].ruleId, verdict }, 'PATCH');
+    assert.equal((await monitor()).warning, false);
+    await revise('否');
+    await revise('否');
+    assert.equal((await monitor()).warning, true);
+    assert.equal((await monitor()).versions[0].quick.reviewed, 1);
+    const liveRule = local.listRules(batch.id).find(r => r.templateSource?.id === mixed.id &&
+      r.templateSource.version === passed.head)!;
+    const monitorRow = { ...original, ruleId: liveRule.id, workspaceId: batch.id, itemId: batchItems[0].id,
+      ruleVersion: liveRule.version, model: 'gemini-decision-2', isTrial: false };
+    local.saveDecisionResults([monitorRow, { ...monitorRow, itemId: batchItems[1].id, isTrial: true }]);
+    const manualCheck = { ...monitorRow, overrideVerdict: '', status: 'approved' as const, note: '' };
+    local.saveHumanReview({ ...manualCheck, automatic: true });
+    local.saveHumanReview({ ...manualCheck, itemId: batchItems[1].id });
+    assert.equal((await monitor()).versions[0].batch.reviewed, 0);
+    local.saveHumanReview(manualCheck);
+    const combinedStats = await monitor();
+    assert.deepEqual(combinedStats.versions[0].actual, { total: 2, reviewed: 2, correct: 1, invalid: 0 });
+    const warn = (minimum: unknown) => call('schemes/' + mixed.id + '/warning', { minimum }, 'PUT');
+    for (const value of [-1, 101, '90', null]) assert.equal((await warn(value)).status, 400);
+    assert.ok((await warn(50)).ok);
+    assert.equal((await monitor()).warning, false);
+    assert.ok((await warn(50.01)).ok);
+    assert.equal((await monitor()).warning, true);
+    await revise('是');
+    assert.equal((await monitor()).warning, false);
+    await revise('否');
+    const revertLive = (n: number) => call(versionsPath + '/' + n + '/restore', { head: passed.head, rollbackFrom: passed.head });
+    assert.equal((await revertLive(1)).status, 409);
+    assert.ok((await revertLive(validationBase)).ok);
+    assert.equal((await revertLive(validationBase)).status, 409);
+    assert.deepEqual(loaded().rules, byNumber(validationBase).template.rules);
+    await revise('是');
+    const reverted = await monitor();
+    assert.equal(reverted.versions[0].number, passed.head + 1);
+    assert.equal(reverted.versions[0].actual.reviewed, 0);
+    assert.equal(reverted.versions[1].actual.correct, 2);
+    assert.equal(reverted.minimum, 50.01);
+    assert.equal(reverted.warning, false);
     local.deleteScheme(mixed.id);
     assert.equal(local.listVersions(mixed.id).length, 0);
     assert.equal((await call(versionsPath)).status, 404);
