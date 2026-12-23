@@ -6,7 +6,7 @@ import { presets, question, type QuickRecord, type Template } from '../../shared
 import { api } from '../api';
 import type { Capture } from '../../shared/capture';
 import { DesktopShortcuts } from './DesktopShortcuts';
-import { accuracy, MonitorButton, MonitorDialog } from './ReleaseMonitor';
+import { accuracy, DeclineSummary, MonitorButton, MonitorDialog } from './ReleaseMonitor';
 import { VersionHistory } from './VersionHistory';
 import { Holdouts } from './Holdouts';
 import { Backtest } from './Backtest';
@@ -71,13 +71,13 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
   useEffect(() => { api.history().then(setHistory).catch(showError); }, []);
   useEffect(() => {
     let current = true;
-    const refresh = () => api.templateStats().then(data => {
+    const refresh = () => api.templateStats(monitorId).then(data => {
       if (current) setStats(data);
     }).catch(e => { if (current) showError(e); });
     void refresh();
     window.addEventListener('focus', refresh);
     return () => { current = false; window.removeEventListener('focus', refresh); };
-  }, [page, history, schemes]);
+  }, [page, history, schemes, monitorId]);
   useEffect(() => { setSearch(''); }, [page]);
   const useTemplate = (id: string) => {
     if (record) {
@@ -184,13 +184,17 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
   return <>
     {schemes.map(t => {
       const data = stats?.[t.id]?.monitor;
-      if (!data?.warning) return null;
+      if (!data || (!data.warning && !data.decline.warning)) return null;
       const [current, previous] = data.versions;
       return <div role="alert" className="desk-line monitor-warning" key={t.id}>
-        <span><b>准确率预警 · {t.name} V{current.number}</b>　{accuracy(current.actual)}（{current.actual.correct}/{current.actual.reviewed}）
-          低于 {data.minimum}%</span>
+        <div className="warning-reasons">
+          <b>{data.decline.warning ? '近期准确率下滑预警' : '准确率预警'} · {t.name} V{current.number}</b>
+          {data.decline.warning && <DeclineSummary monitor={data}/>}
+          {data.warning && <span>累计准确率 {accuracy(current.actual)}（{current.actual.correct}/{current.actual.reviewed}）
+            低于 {data.minimum}%</span>}
+        </div>
         <div className="desk-line">
-          <button className="plain" onClick={() => setMonitorId(t.id)}>查看监控</button>
+          <button className="plain" onClick={() => setMonitorId(t.id)}>{data.decline.warning ? '查看下滑原因' : '查看监控'}</button>
           {previous && <button className="btn" disabled={rollingBack || busy}
             onClick={() => rollback(t).catch(e => setFeedback(e.message))}>回退到 V{previous.number}</button>}
         </div>

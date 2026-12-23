@@ -284,7 +284,24 @@ export interface WorkspaceSummary {
   updatedAt: string;
 }
 
+export interface QuestionMinimum {
+  minSamples?: number;
+  key: string;
+  minimum: number;
+}
+
+export interface QuestionReview extends QuestionMinimum {
+  samples?: number;
+  name: string;
+  size: number;
+  before?: number;
+  after?: number;
+}
+
 export interface ReleaseReview {
+  before?: number;
+  critical?: QuestionReview[];
+  repair?: boolean;
   base: number;
   minimum: number;
   mode: AdapterMode;

@@ -1,4 +1,5 @@
 import { conflicts, reservedMessage } from './engine/holdout.js';
+import { releaseIssue } from '../shared/release.js';
 import { resolveModelId } from './adapters/geminiDecision.js';
 import { backtestRouter } from './backtest.js';
 import { templateStats } from './templateStats.js';
@@ -607,7 +608,10 @@ export async function createApp(dbPath?: string) {
   });
 
   // --- Reusable Schemes ---
-  app.get('/api/template-stats', (_req, res) => res.set('Cache-Control', 'no-store').json(templateStats(db)));
+  app.get('/api/template-stats', (req, res) => {
+    const id = typeof req.query.analysis === 'string' ? req.query.analysis : undefined;
+    res.set('Cache-Control', 'no-store').json(templateStats(db, id));
+  });
 
   app.put('/api/schemes/:id/warning', (req, res) => {
     const minimum = req.body?.minimum;
@@ -615,8 +619,17 @@ export async function createApp(dbPath?: string) {
       return res.status(400).json({ error: '预警门槛须为 0 至 100 之间的百分数。' });
     }
     if (!db.versionHead(req.params.id)) return res.status(404).json({ error: '模板不存在。' });
-    db.setWarningThreshold(req.params.id, minimum);
-    return res.json({ minimum });
+    const { minSamples = db.warningSamples(req.params.id) } = req.body;
+    if (!Number.isSafeInteger(minSamples) || minSamples < 1) {
+      return res.status(400).json({ error: '最低复核样本量须为正整数。' });
+    }
+    const { decline = db.declineSettings(req.params.id) } = req.body;
+    if (!Number.isFinite(decline?.points) || decline.points <= 0 || decline.points > 100 ||
+        !Number.isInteger(decline.minSamples) || decline.minSamples < 1 || decline.minSamples > 100) {
+      return res.status(400).json({ error: '下滑幅度须大于 0 且不超过 100 个百分点，每组最低样本量须为 1 至 100 的整数。' });
+    }
+    db.setWarningThreshold(req.params.id, minimum, minSamples, decline);
+    return res.json({ minimum, minSamples, decline: db.declineSettings(req.params.id) });
   });
 
   app.get('/api/schemes', (_req, res) => {
@@ -630,6 +643,9 @@ export async function createApp(dbPath?: string) {
     for (const version of versions) {
       const review = version.review;
       if (!review || review.published) continue;
+      if (version === versions[0] && review.size && review.before === undefined) {
+        review.before = db.versionReview(id, version.number)?.before;
+      }
       if (version !== versions[0]) review.blocked = '已有更新版本';
       else if (!review.sets.length) review.blocked = '无独立验证集';
       else if (!review.size || review.correct === undefined) review.blocked = '验证未完成';
@@ -637,10 +653,9 @@ export async function createApp(dbPath?: string) {
         review.blocked = '验证集已变化或不兼容，请重新优化';
       } else if (review.mode !== settings.adapterMode || review.model !== resolveModelId(settings.model)) {
         review.blocked = '当前引擎或模型与验收时不一致';
-      } else if (100 * review.correct / review.size < review.minimum) review.blocked = '未达到上线门槛';
-      else if (conflicts(db.holdoutGuards(), db.versionSnapshot(id, version.number)!.rules.flatMap(r => r.examples))) {
+      } else if (conflicts(db.holdoutGuards(), db.versionSnapshot(id, version.number)!.rules.flatMap(r => r.examples))) {
         review.blocked = '示例与留出材料重合';
-      }
+      } else review.blocked = releaseIssue(review) || undefined;
     }
     return versions;
   }

@@ -17,6 +17,7 @@ export interface QuickRecord extends QuickInput {
   hasImage: boolean;
   results: DecisionResult[];
   reviews: Record<string, string>;
+  reviewedAt?: Record<string, string>;
 }
 
 export function question(name: string, instructions = name, options?: string[]): Rule {

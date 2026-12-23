@@ -1,6 +1,23 @@
 import { useState } from 'react';
 import type { CriteriaChange, RankingPlan, VersionRanking } from '../../shared/backtest';
 
+import type { QuestionMinimum, ReleaseReview } from '../../shared/types';
+import { questionIssue, sampleIssue, validSampleMinimum } from '../../shared/release';
+
+export function ReleaseScores({ review }: { review: ReleaseReview }) {
+  const rate = (correct?: number, size?: number) => correct === undefined || !size ? '暂无成绩' :
+    Number((100 * correct / size).toFixed(3)) + '%（' + correct + '/' + size + '）';
+  return <div className="release-scores">
+    <strong>独立验证 · 正式版 V{review.base} → 候选版</strong>
+    <div>综合准确率 {rate(review.before, review.size)} → {rate(review.correct, review.size)} · 门槛 {review.minimum}%</div>
+    {review.critical?.map(q => <div key={q.key}>
+      <strong>{q.name}</strong> · {rate(q.before, q.size)} → {rate(q.after, q.size)} · 门槛 {q.minimum}%
+      <div>独立验证材料 {q.samples ?? q.size} 条 · 最低要求 {q.minSamples ?? 1} 条</div>
+      <span className={questionIssue(q) ? 'loss' : 'gain'}> {questionIssue(q) || '通过'}</span>
+    </div>)}
+  </div>;
+}
+
 export function OptimizationResult({ ranking, size }: { ranking: VersionRanking; size: number }) {
   const base = ranking.optimizedFrom;
   if (!base) return null;
@@ -29,21 +46,30 @@ export function OptimizationResult({ ranking, size }: { ranking: VersionRanking;
     </section> : <p>没有可用的独立验证成绩，以下仅为原题回测。</p>}
     测试集 ·
     <strong>优化前 V{base} {percent(before.correct)}% → 优化后 V{target} {percent(after.correct)}% · {outcome}</strong>
-    <p>两版均重新判断了 {size} 道测试题。建议参考了这批错题，排名仅按测试集计算。</p>
+    <p>两版均重新判断了 {size} 道测试题。{ranking.repair ? '修复标准来自上线复核。' : '建议参考了这批错题，'}排名仅按测试集计算。</p>
   </div>;
 }
 
 export function CriteriaReview({ plan, pending, size, onApprove }: {
-  plan: RankingPlan; pending: boolean; size: number; onApprove: (changes: CriteriaChange[], minimum: number) => void;
+  plan: RankingPlan; pending: boolean; size: number; onApprove: (changes: CriteriaChange[], minimum: number, critical: QuestionMinimum[]) => void;
 }) {
   const [drafts, setDrafts] = useState(() => plan.suggestions.map(s => ({
     ...s, selected: true, value: s.threshold?.toString() ?? '',
   })));
   const [minimum, setMinimum] = useState(String(plan.minimum));
+  const [questions, setQuestions] = useState(() => plan.questions.map(q => ({
+    ...q, required: String(q.minSamples ?? 30), selected: q.minimum !== undefined, value: String(q.minimum ?? plan.minimum),
+  })));
+  const critical = questions.filter(q => q.selected);
+  const validRates = critical.every(q => q.value !== '' && Number(q.value) >= 0 && Number(q.value) <= 100);
+  const validQuestions = validRates && critical.every(q => q.samples && validSampleMinimum(Number(q.required)));
+  const short = critical.some(q => q.samples < Number(q.required));
+  const updateQuestion = (key: string, patch: { selected?: boolean; value?: string; required?: string }) =>
+    setQuestions(prev => prev.map(q => q.key === key ? { ...q, ...patch } : q));
   const thresholdValid = minimum !== '' && Number(minimum) >= 0 && Number(minimum) <= 100;
-  const [open, setOpen] = useState(false);
-  if (!plan.last?.mistakes?.length || plan.blocked[plan.active]) return null;
-  if (!plan.last.rows.some(row => row.number === plan.active)) {
+  const [open, setOpen] = useState(!!plan.repair);
+  if ((!plan.repair && !plan.last?.mistakes?.length) || plan.blocked[plan.active]) return null;
+  if (!plan.repair && !plan.last?.rows.some(row => row.number === plan.active)) {
     return <p>勾选当前版本 V{plan.active} 和历史版本一起回测后，可分析当前判断标准。</p>;
   }
   if (!drafts.length) return <p>当前版本没有仍在反复出错的题目，暂无优化建议。</p>;
@@ -55,14 +81,15 @@ export function CriteriaReview({ plan, pending, size, onApprove }: {
     (d.instructions.trim() !== d.original.trim() || (d.threshold !== undefined && Number(d.value) !== d.originalThreshold)));
   return <div className="criteria-review">
     <div className="desk-line">
-      <b>判断标准优化建议 · {drafts.length} 个问题</b>
+      <b>{plan.repair ? '修复候选版草稿' : '判断标准优化建议'} · {drafts.length} 个问题</b>
       <button className="btn" disabled={pending} onClick={() => setOpen(!open)}>{open ? '收起建议' : '查看修改建议'}</button>
     </div>
-    <small>根据 V{plan.active} 仍答错的重复错题在本地归纳。请核对推测的原因，测试材料不会加入示例。</small>
+    {plan.repair ? <small>基于正式版 V{plan.active} 的人工复核，已排除 {plan.repair.excluded} 条留出或无法还原的记录。请核对修改，错题不会加入示例。</small> :
+      <small>根据 V{plan.active} 仍答错的重复错题在本地归纳。请核对推测的原因，测试材料不会加入示例。</small>}
     {open && <>
       {drafts.map(d => <article key={d.key}>
         <label><input type="checkbox" checked={d.selected} disabled={pending}
-          onChange={e => update(d.key, { selected: e.target.checked })}/> {d.name} · {d.count} 道反复错题</label>
+          onChange={e => update(d.key, { selected: e.target.checked })}/> {d.name} · {d.count} 道{plan.repair ? '近期' : '反复'}错题</label>
         <ul>{d.findings.map(line => <li key={line}>{line}</li>)}</ul>
         <small>当前标准</small><p className="snapshot">{d.original || '未填写'}</p>
         <label>建议标准（可编辑）
@@ -82,12 +109,39 @@ export function CriteriaReview({ plan, pending, size, onApprove }: {
           disabled={pending} onChange={e => setMinimum(e.target.value)}/>
       </label>
       {!thresholdValid && <p role="alert">请填写 0 至 100 之间的百分数。</p>}
-      <p>正式版 V{plan.active} 继续使用。所有独立验证集完整验收且综合准确率达标后，才可确认上线。</p>
+      <fieldset className="release-questions" disabled={pending}>
+        <legend>关键判断问题（可选）</legend>
+        <small>综合准确率和每个勾选问题的准确率都须达到各自门槛，且不能低于正式版 V{plan.active}。</small>
+        {questions.map(q => <div key={q.key}>
+          <label><input type="checkbox" checked={q.selected}
+            onChange={e => updateQuestion(q.key, { selected: e.target.checked, value: q.minimum === undefined ? minimum : q.value })}/>
+            {q.name} · {q.samples} 条独立验证材料</label>
+          {q.selected && <>
+            <div className="question-limits">
+              <label>最低准确率（%）
+                <input className="input" type="number" min="0" max="100" step="any" value={q.value}
+                  aria-label={q.name + '最低准确率（%）'} onChange={e => updateQuestion(q.key, { value: e.target.value })}/>
+              </label>
+              <label>最低验证样本量（条）
+                <input className="input" type="number" min="1" step="1" value={q.required}
+                  aria-label={q.name + '最低验证样本量（条）'} onChange={e => updateQuestion(q.key, { required: e.target.value })}/>
+              </label>
+            </div>
+            {sampleIssue(q.samples, Number(q.required)) && <small role="alert">
+              {sampleIssue(q.samples, Number(q.required))}。
+            </small>}
+          </>}
+        </div>)}
+        {!validRates && <small role="alert">单项门槛须为 0 至 100 之间的百分数。</small>}
+        {short && <p>样本不足，准确率达标也不能上线。请在「独立测试集」中新建独立验证集，补足后重新生成候选版并验收。</p>}
+      </fieldset>
       <p>确认后创建候选版 V{plan.head + 1}，用相同模型重测修改前后两版，每版 {size} 道测试题和 {plan.validation.size} 道验证题，共 {2 * (size + plan.validation.size)} 次判断。
         停止回测也会保留新版本。{!valid && '请勾选有修改的问题，填写标准并检查阈值。'}</p>
-      <button className="btn btn-primary" disabled={!valid || !thresholdValid || pending} onClick={() => onApprove(selected.map(d => ({
+      <button className="btn btn-primary" disabled={!valid || !thresholdValid || !validQuestions || pending} onClick={() => onApprove(selected.map(d => ({
         key: d.key, instructions: d.instructions, threshold: d.threshold === undefined ? undefined : Number(d.value),
-      })), Number(minimum))}>确认创建候选版并回测</button>
+      })), Number(minimum), critical.map(q => ({
+        key: q.key, minimum: Number(q.value), minSamples: Number(q.required),
+      })))}>{short ? '创建候选版并回测（不可上线）' : '确认创建候选版并回测'}</button>
     </>}
   </div>;
 }

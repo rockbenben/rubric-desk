@@ -1,3 +1,5 @@
+import { analyzeDecline } from '../server/declineAnalysis.js';
+import { reviewTrends } from '../server/reviewTrends.js';
 import type { ExamplePool } from '../shared/learning.js';
 import { groupMaterials, prepareBacktest } from '../server/engine/backtestPlan.js';
 import { runPairs } from '../server/backtest.js';
@@ -1347,6 +1349,15 @@ async function main() {
     assert.equal((await monitor()).warning, false);
     await revise('否');
     await revise('否');
+    const firstReviews = await monitor();
+    assert.equal(firstReviews.minSamples, 10);
+    assert.equal(firstReviews.warning, false);
+    assert.deepEqual(firstReviews.trends.week.current, { correct: 0, reviewed: 1 });
+    const setSamples = (minSamples: unknown) => call('schemes/' + mixed.id + '/warning', { minimum: 90, minSamples }, 'PUT');
+    for (const invalid of [0, -1, 1.1, null, '2', Number.MAX_SAFE_INTEGER + 1]) {
+      assert.equal((await setSamples(invalid)).status, 400);
+    }
+    assert.ok((await setSamples(1)).ok);
     assert.equal((await monitor()).warning, true);
     assert.equal((await monitor()).versions[0].quick.reviewed, 1);
     const liveRule = local.listRules(batch.id).find(r => r.templateSource?.id === mixed.id &&
@@ -1361,6 +1372,11 @@ async function main() {
     local.saveHumanReview(manualCheck);
     const combinedStats = await monitor();
     assert.deepEqual(combinedStats.versions[0].actual, { total: 2, reviewed: 2, correct: 1, invalid: 0 });
+    assert.deepEqual(combinedStats.trends.hundred.current, { correct: 1, reviewed: 2 });
+    assert.ok((await setSamples(3)).ok);
+    assert.equal((await monitor()).warning, false);
+    assert.ok((await setSamples(2)).ok);
+    assert.equal((await monitor()).warning, true);
     const warn = (minimum: unknown) => call('schemes/' + mixed.id + '/warning', { minimum }, 'PUT');
     for (const value of [-1, 101, '90', null]) assert.equal((await warn(value)).status, 400);
     assert.ok((await warn(50)).ok);
@@ -1382,9 +1398,278 @@ async function main() {
     assert.equal(reverted.versions[1].actual.correct, 2);
     assert.equal(reverted.minimum, 50.01);
     assert.equal(reverted.warning, false);
+    assert.equal(reverted.minSamples, 2);
+    assert.equal(reverted.trends.week.current.reviewed, 0);
+    console.log('34. Checking dated reviews, prior periods, 100-review windows and sample gates...');
+    const nowTrend = new Date(2026, 2, 15, 12);
+    const offsets = [0, 6, 7, 13, 14, 29, 30, 59, 60];
+    const dated = reviewTrends(offsets.map(days => ({
+      time: new Date(2026, 2, 15 - days).getTime(), correct: days % 2 === 0,
+    })), nowTrend);
+    assert.deepEqual(dated.week.current, { correct: 2, reviewed: 2 });
+    assert.deepEqual(dated.week.previous, { correct: 0, reviewed: 2 });
+    assert.equal(dated.week.points.length, 7);
+    assert.equal(dated.week.points[1].reviewed, 0);
+    assert.deepEqual(dated.month.current, { correct: 3, reviewed: 6 });
+    assert.deepEqual(dated.month.previous, { correct: 1, reviewed: 2 });
+    assert.equal(dated.month.points.length, 30);
+    assert.equal(dated.hundred.current.reviewed, 9);
+    const ordered = reviewTrends(Array.from({ length: 205 }, (_, i) => ({
+      time: nowTrend.getTime() - i * 1000, correct: i < 30 || i >= 120,
+    })).reverse(), nowTrend);
+    assert.deepEqual(ordered.hundred.current, { correct: 30, reviewed: 100 });
+    assert.deepEqual(ordered.hundred.previous, { correct: 80, reviewed: 100 });
+    assert.equal(ordered.hundred.points.length, 10);
+    assert.equal(ordered.hundred.points[0].correct, 0);
+    assert.equal(ordered.hundred.points[9].correct, 10);
+    const undated = await (await dailyInput(reverted.head)).json() as QuickRecord;
+    local.saveQuick({ ...undated, mode: 'gemini', reviews: { [undated.results[0].ruleId]: '是' } });
+    const unknownTime = await monitor();
+    assert.equal(unknownTime.versions[0].actual.reviewed, 1);
+    assert.equal(unknownTime.undated, 1);
+    assert.equal(unknownTime.trends.hundred.current.reviewed, 0);
+    console.log('35. Alerting on a recent decline independently of cumulative accuracy...');
+    const declineSettings = (points: unknown, minSamples: unknown) => call('schemes/' + mixed.id + '/warning',
+      { minimum: 90, minSamples: 10, decline: { points, minSamples } }, 'PUT');
+    assert.deepEqual(unknownTime.decline, { points: 10, minSamples: 100, warning: false });
+    for (const [points, size] of [[0, 1], [101, 1], [10, 0], [10, 101], [10, 1.5], ['10', 10], [10, null]]) {
+      assert.equal((await declineSettings(points, size)).status, 400);
+    }
+    assert.equal((await monitor()).minimum, 50.01);
+    const stamp = Date.now() - 10000;
+    const seedReviews = (start: number, end: number) => {
+      for (let offset = start; offset < end; offset += 10) {
+        const record: QuickRecord = { ...undated, mode: 'gemini', id: 'trend-' + offset, reviews: {}, reviewedAt: {},
+          template: { ...undated.template, rules: [] }, results: [] };
+        for (let i = offset; i < Math.min(end, offset + 10); i++) {
+          const key = 'review-' + i;
+          record.template.rules.push({ ...undated.template.rules[0], key });
+          record.results.push({ ...undated.results[0], id: key, ruleId: key, noulProb: 1,
+            verdictLabel: '是 (100%)', model: 'gemini-decision-2' });
+          record.reviews[key] = i < 11 || i === 199 ? '否' : '是';
+          record.reviewedAt![key] = new Date(stamp - i * 1000).toISOString();
+        }
+        local.saveQuick(record);
+      }
+    };
+    const detailed = async () => (await (await call('template-stats?analysis=' + mixed.id)).json() as TemplateStats)[mixed.id].monitor!.analysis;
+    seedReviews(0, 150);
+    assert.equal(await detailed(), undefined);
+    assert.equal((await monitor()).decline.warning, false);
+    assert.ok((await declineSettings(11, 51)).ok);
+    assert.equal((await monitor()).decline.warning, false);
+    assert.ok((await declineSettings(11, 50)).ok);
+    assert.deepEqual((await monitor()).decline, { points: 11, minSamples: 50, warning: true, drop: 11 });
+    const partialAnalysis = (await detailed())!;
+    assert.equal(partialAnalysis.materials[0].contribution, 11);
+    assert.deepEqual(partialAnalysis.materials[0].previous, { errors: 0, reviewed: 50 });
+    seedReviews(150, 200);
+    assert.ok((await declineSettings(10, 100)).ok);
+    const declined = await monitor();
+    assert.equal(declined.warning, false);
+    assert.deepEqual(declined.trends.hundred.previous, { correct: 99, reviewed: 100 });
+    assert.deepEqual(declined.trends.hundred.current, { correct: 89, reviewed: 100 });
+    assert.deepEqual(declined.decline, { points: 10, minSamples: 100, warning: true, drop: 10 });
+    assert.ok((await declineSettings(10.01, 100)).ok);
+    assert.equal((await monitor()).decline.warning, false);
+    assert.ok((await declineSettings(10, 100)).ok);
+    await warn(100);
+    assert.equal((await monitor()).warning, true);
+    assert.equal((await monitor()).decline.warning, true);
+    assert.ok((await call('quick/trend-0', { ruleId: 'review-0', verdict: '是' }, 'PATCH')).ok);
+    const recovered = await monitor();
+    assert.equal(recovered.decline.warning, false);
+    assert.equal(recovered.decline.drop, 9);
+    assert.equal(recovered.warning, true);
+    console.log('36. Explaining changes in error share by question, material and confusion pair...');
+    assert.equal(recovered.analysis, undefined);
+    const analysis = (await detailed())!;
+    assert.equal(analysis.recentErrors, 10);
+    assert.equal(analysis.mistakes.length, 11);
+    for (const groups of [analysis.questions, analysis.materials, analysis.directions]) {
+      assert.equal(groups.reduce((sum, g) => sum + g.contribution, 0), 9);
+      assert.ok(groups[0].advice.length);
+    }
+    const sampleRow = (id: string, key: string, expected: string, predicted: string, image = false) => ({
+      key, mode: 'gemini' as const, raw: expected, reviewedAt: new Date(stamp).toISOString(),
+      quick: { ...real, id, text: '无需回复 13812345678', hasImage: image },
+      rule: { ...liveRule, key, name: key, noulThreshold: 0.5 },
+      result: { ...original, itemId: id, noulProb: predicted === '是' ? 1 : 0, verdictLabel: predicted },
+    });
+    const falsePositive = sampleRow('a', '跟进', '否', '是', true);
+    const good = sampleRow('b', '跟进', '否', '否', true);
+    const missedReply = sampleRow('c', '回复', '是', '否');
+    const batchMistake = { ...missedReply, quick: undefined, result: { ...missedReply.result, itemId: batchItems[0].id } };
+    const clean = sampleRow('d', '回复', '是', '是');
+    const causes = analyzeDecline(local, [falsePositive, good, falsePositive, good, batchMistake, clean],
+      [falsePositive, good, missedReply, clean, clean, clean]);
+    assert.equal(causes.questions[0].label, '跟进');
+    assert.equal(causes.questions[0].contribution, 100 / 6);
+    assert.ok(causes.questions[0].advice[0].includes('错误率未升高'));
+    assert.ok(causes.questions[0].advice.some(line => line.includes('否定词')));
+    assert.equal(causes.materials.find(m => m.label.startsWith('批量'))!.current.errors, 1);
+    assert.equal(causes.materials.find(m => m.label === '快速判断 · 图文')!.current.reviewed, 4);
+    assert.equal(causes.directions[0].label, '跟进 · 是 → 否');
+    assert.equal(causes.directions[0].current.reviewed, 4);
+    assert.equal(causes.mistakes[0].expected, '否');
+    assert.ok(!JSON.stringify(causes).includes('13812345678'));
+    assert.equal(analyzeDecline(local, [good], [clean]).mistakes.length, 0);
+    console.log('37. Repairing a decline from reviewed work with independent release checks...');
+    const repairPath = mixedPath + '/repair';
+    assert.equal((await call(repairPath)).status, 400);
+    const addRepairSet = async (purpose: string, text: string) => {
+      const row = await review(text, '否', loaded());
+      const created = await call(mixedPath + '/sets', {
+        name: purpose, purpose, ids: [row.results[0].id], revision: (await readPlan(mixedPath + '?pool=1')).revision,
+      });
+      assert.equal(created.status, 201);
+    };
+    await addRepairSet('test', 'repair test unique');
+    assert.equal((await call(repairPath)).status, 409);
+    await addRepairSet('validation', 'repair validation unique');
+    for (let i = 0; i < 200; i += 10) {
+      const row = local.getQuick('trend-' + i)!;
+      row.template.rules = row.template.rules.map(() => loaded().rules[0]);
+      row.text = i === 0 ? 'repair validation unique' : '无需回复，请归档 ' + i;
+      row.results = row.results.map(r => ({ ...r, itemId: row.id }));
+      local.saveQuick(row);
+    }
+    const previewRepair = async () => {
+      const response = await call(repairPath);
+      assert.equal(response.status, 200);
+      return await response.json() as RankingPlan;
+    };
+    const draft = await previewRepair();
+    assert.equal(draft.repair?.excluded, 10);
+    assert.equal(draft.active, reverted.head);
+    assert.equal(draft.head, draft.active);
+    assert.equal(draft.suggestions.length, 1);
+    assert.ok(draft.suggestions[0].instructions.includes('否定词'));
+    assert.ok(draft.suggestions[0].instructions.includes('例外条件'));
+    assert.equal(draft.suggestions[0].count, 1);
+    assert.ok(!JSON.stringify(draft).includes('repair validation unique'));
+    assert.equal((await call(repairPath, { revision: draft.revision })).status, 400);
+    const repair = (plan: RankingPlan, threshold: number, confirmed = true) => call(repairPath, {
+      revision: plan.revision, approval: { confirmed, minimum: 100, changes: [{
+        key: plan.suggestions[0].key, instructions: plan.suggestions[0].instructions + ' 复核主体。', threshold,
+      }] },
+    });
+    assert.equal((await repair(draft, 0, false)).status, 400);
+    const changedReview = local.getQuick('trend-10')!;
+    changedReview.text += ' 进度通知';
+    local.saveQuick(changedReview);
+    assert.equal((await repair(draft, 0)).status, 409);
+    assert.equal(local.versionHead(mixed.id), draft.head);
+    for (const threshold of [0, 1]) {
+      const next = await previewRepair();
+      const response = await repair(next, threshold);
+      assert.equal(response.status, 200);
+      const events = (await response.text()).trim().split('\n').map(line => JSON.parse(line));
+      const ranking = events.at(-1).ranking;
+      assert.equal(ranking.repair, true);
+      assert.equal(ranking.optimizedFrom, draft.active);
+      assert.equal(ranking.validation[0].after, threshold);
+      assert.equal(events.filter(e => e.completed).length, 4);
+      assert.equal((await monitor()).versions[0].number, draft.active);
+      assert.equal((await publish(next.head + 1)).status, threshold ? 200 : 409);
+    }
+    assert.equal((await monitor()).versions[0].number, draft.head + 2);
+    assert.ok(loaded().rules[0].instructions.includes('复核主体'));
     local.deleteScheme(mixed.id);
+    assert.deepEqual(local.declineSettings(mixed.id), { points: 10, minSamples: 100 });
     assert.equal(local.listVersions(mixed.id).length, 0);
     assert.equal((await call(versionsPath)).status, 404);
+
+    console.log('38. Enforcing paired overall and per-question release gates across validation sets...');
+    const initialGate = local.saveScheme({ ...builtin, name: '防退步', rules: ['risk', 'reply', 'other'].map(key => ({
+      ...builtin.rules[0], key, name: key, noulThreshold: 1, examples: [],
+    })) });
+    const liveGate = local.saveScheme({ ...initialGate, name: '关键问题' }, initialGate);
+    const gatePath = 'backtests/' + liveGate.id;
+    const gateVersions = 'schemes/' + liveGate.id + '/versions';
+    const gateSet = async (purpose: string, text: string, labels: string[]) => {
+      const row = await (await call('quick', { template: liveGate, text, mode: 'mock' })).json() as QuickRecord;
+      const ids: string[] = [];
+      for (const [i, verdict] of labels.entries()) {
+        if (!verdict) continue;
+        ids.push(row.results[i].id);
+        assert.ok((await call('quick/' + row.id, { ruleId: row.results[i].ruleId, verdict }, 'PATCH')).ok);
+      }
+      const response = await call(gatePath + '/sets', { purpose, ids, name: text,
+        revision: (await readPlan(gatePath + '?pool=1')).revision });
+      assert.equal(response.status, 201);
+      return (await response.json() as { id: string }).id;
+    };
+    const idGate = await gateSet('test', 'gate discover', ['是', '是']);
+    await gateSet('validation', 'gate validation alpha', ['否', '是']);
+    await gateSet('validation', 'gate validation beta', ['', '是']);
+    const pathGate = gatePath + '/sets/' + idGate + '/versions';
+    const gatePlan = async () => await (await call(pathGate)).json() as RankingPlan;
+    const rerank = async () => {
+      await (await call(pathGate, { numbers: [1, 2], revision: (await gatePlan()).revision })).text();
+      return gatePlan();
+    };
+    const createGate = (plan: RankingPlan, keys: string[], critical: unknown, threshold = 0) => call(pathGate, {
+      revision: plan.revision, approval: { confirmed: true, minimum: 0, critical, rankingAt: plan.last!.at,
+        changes: keys.map(key => ({ key, threshold, instructions: '必须核实' })) },
+    });
+    const gatePublish = (number: number) => call(gateVersions + '/' + number + '/publish', { confirmed: true });
+    const gateDraft = await rerank();
+    assert.deepEqual(gateDraft.questions.map(q => q.size), [1, 2, 0]);
+    const protect = { key: 'risk', minimum: 0 };
+    for (const critical of [null, {}, [protect, protect], [{ key: 'other', minimum: 90 }],
+      [{ key: 'missing', minimum: 90 }], ...['50', -1, 101, null].map(minimum => [{ key: 'risk', minimum }])]) {
+      assert.equal((await createGate(gateDraft, ['risk'], critical)).status, 400);
+    }
+    assert.equal(local.versionHead(liveGate.id), 2);
+    const verifyGate = async (plan: RankingPlan, keys: string[], critical: unknown, expected: number, reason: string, threshold = 0) => {
+      const response = await createGate(plan, keys, critical, threshold);
+      assert.equal(response.status, 200);
+      await response.text();
+      const number = plan.head + 1;
+      const score = local.versionReview(liveGate.id, number)!;
+      assert.deepEqual([score.before, score.correct, score.size], [1, expected, 3]);
+      assert.equal(local.publishCandidate(liveGate.id, number), false);
+      const rejected = await gatePublish(number);
+      assert.equal(rejected.status, 409);
+      assert.ok((await rejected.text()).includes(reason));
+      assert.deepEqual(local.listSchemes().find(t => t.id === liveGate.id)!.rules, local.versionSnapshot(liveGate.id, 2)!.rules);
+      return rerank();
+    };
+    const noDrop = await verifyGate(gateDraft, ['risk'], [], 0, '综合准确率低于正式版');
+    const higher = await verifyGate(noDrop, ['risk', 'reply'], [protect], 2, '「risk」低于正式版');
+    assert.equal(higher.questions[0].minimum, 0);
+    const same = await verifyGate(higher, ['risk', 'reply'], undefined, 2, '「risk」低于正式版');
+    const finalGate = await verifyGate(same, ['reply'], [{ key: 'reply', minimum: 0.01 }], 1, '「reply」未达到', 1);
+    console.log('39. Requiring independent material counts for each critical question...');
+    assert.deepEqual(finalGate.questions.map(q => q.samples), [1, 2, 0]);
+    for (const minSamples of [0, -1, 1.5, null, '3', Number.MAX_SAFE_INTEGER + 1]) {
+      assert.equal((await createGate(finalGate, ['reply'], [{ ...protect, minSamples }])).status, 400);
+    }
+    const emptyGate = await createGate(finalGate, ['reply'], [{ key: 'other', minimum: 0, minSamples: 8 }]);
+    assert.equal(emptyGate.status, 400);
+    assert.ok((await emptyGate.text()).includes('还需补充 8 条'));
+    const shortGate = await verifyGate(finalGate, ['reply'], [
+      { key: 'risk', minimum: 100, minSamples: 2, samples: 999 },
+      { key: 'reply', minimum: 100, minSamples: 5 },
+    ], 3, '「risk」还需补充 1 条独立验证材料');
+    const shortReview = local.versionReview(liveGate.id, shortGate.head)!;
+    assert.equal(shortReview.correct, shortReview.size);
+    assert.deepEqual(shortReview.critical?.map(q => [q.samples, q.minSamples]), [[1, 2], [2, 5]]);
+    assert.deepEqual(shortGate.questions.map(q => q.minSamples), [2, 5, undefined]);
+    const inherited = await verifyGate(shortGate, ['reply'], undefined, 3, '「reply」还需补充 3 条独立验证材料');
+    await gateSet('validation', 'gate validation gamma', ['否']);
+    assert.equal((await createGate(inherited, ['reply'], undefined)).status, 409);
+    assert.equal((await gatePublish(inherited.head)).status, 409);
+    const enough = await rerank();
+    assert.deepEqual(enough.questions.map(q => q.samples), [2, 2, 0]);
+    const success = await createGate(enough, ['reply'], [
+      { key: 'risk', minimum: 100 }, { key: 'reply', minimum: 100, minSamples: 2 },
+    ]);
+    await success.text();
+    assert.deepEqual(local.versionReview(liveGate.id, enough.head + 1)!.critical?.map(q => [q.before, q.after, q.size, q.minSamples]),
+      [[2, 2, 2, 2], [0, 2, 2, 2]]);
+    assert.equal((await gatePublish(enough.head + 1)).status, 200);
   } finally {
     server.close();
     local.flush();

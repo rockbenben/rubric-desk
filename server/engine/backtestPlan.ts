@@ -52,6 +52,12 @@ export function restoreInput(db: WorkbenchDB, row: HistoryRow): { input: Input; 
   return { input, original: item.primaryText };
 }
 
+export function inputFingerprints(original: string, input: Input) {
+  const text = typeof input === 'string' ? input : input.map(b => b.type === 'text' ? b.text : '').join('');
+  const files = typeof input === 'string' ? [] : input.flatMap(b => b.type === 'text' ? [] : [sha256(b.data)]);
+  return { text, files, fingerprints: [canonical(original), canonical(text), ...files].filter(Boolean) };
+}
+
 // Inputs sharing a source, normalized text or attachment must stay on the same side.
 export function groupMaterials(pairs: Pick<Pair, 'sample' | 'guards'>[]) {
   const owner = new Map<string, number>();
@@ -106,9 +112,7 @@ export function prepareBacktest(db: WorkbenchDB, template: ProcessingScheme, poo
       continue;
     }
     const { original, input } = restored;
-    const text = typeof input === 'string' ? input : input.map(b => b.type === 'text' ? b.text : '').join('');
-    const files = typeof input === 'string' ? [] : input.flatMap(b => b.type === 'text' ? [] : [sha256(b.data)]);
-    const fingerprints = [canonical(original), canonical(text), ...files].filter(Boolean);
+    const { text, files, fingerprints } = inputFingerprints(original, input);
     if (isExample) {
       fingerprints.forEach(f => used.add(f));
       if (target && raw) skipped.used++;

@@ -1,3 +1,5 @@
+import { analyzeDecline } from './declineAnalysis.js';
+import { reviewPeriods, reviewTrends, type ReviewSample } from './reviewTrends.js';
 import { isDeepStrictEqual } from 'node:util';
 import { countAnswer, emptyCounts, type ReleasePerformance, type TemplateStats } from '../shared/learning.js';
 import type { Rule, QuickRecord } from '../shared/quick.js';
@@ -12,6 +14,7 @@ export interface HistoryRow {
   result: DecisionResult;
   mode: AdapterMode;
   raw?: string;
+  reviewedAt?: string;
   quick?: QuickRecord;
 }
 
@@ -20,7 +23,7 @@ export function* historyRows(db: WorkbenchDB): Generator<HistoryRow> {
     for (const [i, result] of quick.results.entries()) {
       const rule = quick.template.rules[i];
       yield { templateId: quick.template.id, version: quick.templateVersion, key: rule.key, rule, result, mode: quick.mode,
-        raw: quick.reviews[result.ruleId], quick };
+        raw: quick.reviews[result.ruleId], reviewedAt: quick.reviewedAt?.[result.ruleId], quick };
     }
   }
   for (const workspace of db.linkedWorkspaces()) {
@@ -33,12 +36,16 @@ export function* historyRows(db: WorkbenchDB): Generator<HistoryRow> {
       const review = reviews.get(result.itemId + ':' + result.ruleId);
       yield { templateId: rule.templateSource.id, version: rule.templateSource.version, key: rule.templateSource.key, rule, result,
         mode: result.model.endsWith('(local-mock)') ? 'mock' : 'gemini',
+        reviewedAt: review?.updatedAt,
         raw: review?.status === 'approved' ? result.verdictLabel : review?.overrideVerdict };
     }
   }
 }
 
-export function templateStats(db: WorkbenchDB): TemplateStats {
+export function templateStats(db: WorkbenchDB, analysisId?: string, analyze = analyzeDecline): TemplateStats {
+  const now = new Date();
+  const samples = new Map<string, Array<ReviewSample & { row?: HistoryRow }>>();
+  const emptyTrends = reviewTrends([], now);
   const stats: TemplateStats = Object.create(null);
   const performance = new Map<string, Map<number, ReleasePerformance>>();
   const legacy = new Map<string, Map<string, number>>();
@@ -49,9 +56,14 @@ export function templateStats(db: WorkbenchDB): TemplateStats {
     const versions = live.map(v => ({
       number: v.number, quick: emptyCounts(), batch: emptyCounts(), actual: emptyCounts(),
     }));
+    samples.set(template.id, []);
     stats[template.id] = {
       gemini: emptyCounts(), mock: emptyCounts(),
-      monitor: { minimum: db.warningThreshold(template.id), head: list[0].number, versions, warning: false },
+      monitor: {
+        decline: { ...db.declineSettings(template.id), warning: false },
+        minimum: db.warningThreshold(template.id), minSamples: db.warningSamples(template.id),
+        head: list[0].number, versions, warning: false, trends: emptyTrends, undated: 0,
+      },
     };
     performance.set(template.id, new Map(versions.map(v => [v.number, v])));
     legacy.set(template.id, new Map(live.map(v => [v.at, v.number])));
@@ -65,7 +77,8 @@ export function templateStats(db: WorkbenchDB): TemplateStats {
     if (!snapshots.has(key)) snapshots.set(key, db.versionSnapshot(id, number)!.rules.filter(r => r.enabled));
     return isDeepStrictEqual(snapshots.get(key), record.template.rules) ? number : undefined;
   };
-  for (const { templateId, version, mode, rule, result, raw, quick } of historyRows(db)) {
+  for (const row of historyRows(db)) {
+    const { templateId, version, mode, rule, result, raw, quick, reviewedAt } = row;
     if (!templateId || templateId === 'snapshot') continue;
     const group = stats[templateId] ??= { gemini: emptyCounts(), mock: emptyCounts() };
     countAnswer(group[mode], rule, result, raw);
@@ -73,13 +86,32 @@ export function templateStats(db: WorkbenchDB): TemplateStats {
     const number = version ?? (quick && historicalVersion(templateId, quick));
     const release = number && performance.get(templateId)?.get(number);
     if (!release) continue;
-    countAnswer(release.actual, rule, result, raw);
+    const correct = countAnswer(release.actual, rule, result, raw);
+    if (correct !== undefined && release === group.monitor.versions[0]) {
+      const time = Date.parse(reviewedAt ?? '');
+      if (Number.isFinite(time) && time <= now.getTime()) samples.get(templateId)!.push({ time, correct, row: templateId === analysisId ? row : undefined });
+      else group.monitor.undated++;
+    }
     countAnswer(quick ? release.quick : release.batch, rule, result, raw);
   }
-  for (const { monitor } of Object.values(stats)) {
+  for (const [id, { monitor }] of Object.entries(stats)) {
     if (!monitor) continue;
     const { reviewed, correct } = monitor.versions[0].actual;
-    monitor.warning = reviewed > 0 && 100 * correct / reviewed < monitor.minimum;
+    const rows = samples.get(id)!;
+    const periods = rows.length ? reviewPeriods(rows, now) : undefined;
+    if (periods) monitor.trends = periods.trends;
+    monitor.warning = reviewed >= monitor.minSamples && 100 * correct / reviewed < monitor.minimum;
+    const { decline, trends } = monitor;
+    const { current, previous } = trends.hundred;
+    if (current.reviewed >= decline.minSamples && previous.reviewed >= decline.minSamples) {
+      // Subtract integer cross-products before division so exact thresholds remain inclusive.
+      decline.drop = 100 * (previous.correct * current.reviewed - current.correct * previous.reviewed) /
+        (previous.reviewed * current.reviewed);
+      decline.warning = decline.drop >= decline.points;
+      if (periods && id === analysisId) {
+        monitor.analysis = analyze(db, periods.current.map(s => s.row!), periods.previous.map(s => s.row!));
+      }
+    }
   }
   return stats;
 }

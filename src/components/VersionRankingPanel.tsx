@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { CriteriaReview, OptimizationResult } from './CriteriaReview';
+import type { QuestionMinimum } from '../../shared/types';
 import type { CriteriaChange, HoldoutInfo, RankingPlan } from '../../shared/backtest';
 import type { ProcessingScheme, SchemeVersion } from '../../shared/types';
 import { api } from '../api';
@@ -60,7 +61,7 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
   const multi = ids.length > 1;
   const bestSpread = Math.min(...(plan?.last?.rows.map(row => row.spread ?? Infinity) ?? []));
   const total = progress && saved ? 2 * (size + (plan?.validation.size ?? 0)) : selected.size * size;
-  const start = async (changes?: CriteriaChange[], minimum?: number) => {
+  const start = async (changes?: CriteriaChange[], minimum?: number, critical?: QuestionMinimum[]) => {
     if (!plan || pending || (!changes && selected.size < 2)) return;
     const numbers = changes ? [active, head + 1] : [...selected].sort((a, b) => a - b);
     const validation = changes ? plan.validation : { size: 0, attachments: 0, local: 0 };
@@ -81,7 +82,7 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
           setSelected(new Set(numbers));
         }
         if ('ranking' in event) finished = true;
-      }, changes ? { confirmed: true, minimum, rankingAt: plan.last!.at, changes } : undefined);
+      }, changes ? { confirmed: true, minimum, critical, rankingAt: plan.last!.at, changes } : undefined);
     } catch (e) {
       setError(controller.signal.aborted ? '已停止，本次成绩未保存。' : e instanceof Error ? e.message : String(e));
     } finally {

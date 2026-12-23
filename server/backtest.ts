@@ -1,5 +1,7 @@
+import { sampleIssue, validSampleMinimum } from '../shared/release.js';
+import type { QuestionReview } from '../shared/types.js';
 import { applyCriteria } from './engine/criteriaSuggestions.js';
-import { rankingMistakes, rankingPlan } from './engine/versionRanking.js';
+import { prepareRepair, rankingMistakes, rankingPlan } from './engine/versionRanking.js';
 import { resolveModelId } from './adapters/geminiDecision.js';
 import { analyzeExamples } from './engine/exampleEffects.js';
 import { batchDigest, examplePool, stageUndo } from './engine/bulkExamples.js';
@@ -116,19 +118,28 @@ export function backtestRouter(db: WorkbenchDB) {
     }
     return res.json(db.restoreRules(info.id, template, plan, rules, undo));
   });
-  router.all('/:id/sets/:setId/versions', async (req, res) => {
+  router.all(['/:id/sets/:setId/versions', '/:id/repair'], async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'POST') return res.sendStatus(405);
     if (running && req.method === 'POST') return res.status(409).json({ error: '已有回测在运行。' });
-    const { id, setId } = req.params;
-    const ids = setId.split(',');
+    const { id } = req.params;
+    const repair = req.params.setId === undefined;
+    const holdouts = db.listHoldouts();
+    const ids = repair ? holdouts.filter(s => s.templateId === id && s.purpose !== 'validation').map(s => s.id)
+      : String(req.params.setId).split(',');
+    if (!ids.length) return res.status(400).json({ error: '请先在「独立测试集」中新建测试集。' });
     const chosen = new Set(ids);
     if (chosen.size !== ids.length || chosen.has('')) return res.status(400).json({ error: '请选择不同的测试集。' });
-    const sets = db.listHoldouts().filter(s => chosen.has(s.id) && s.purpose !== 'validation');
+    const sets = holdouts.filter(s => chosen.has(s.id) && s.purpose !== 'validation');
     const prepared = sets.length === ids.length && rankingPlan(db, id, sets);
     if (!prepared) return res.status(404).json({ error: '模板或测试集不可用。' });
     const { plan, key, groups, settings, guards, validationGroups } = prepared;
+    if (repair) {
+      const error = prepareRepair(db, plan, guards);
+      if (error) return res.status(409).json({ error });
+      if (req.method === 'POST' && !req.body?.approval) return res.status(400).json({ error: '需要确认修复标准。' });
+    }
     if (req.method === 'GET') return res.set('Cache-Control', 'no-store').json(plan);
-    if (req.body?.revision !== plan.revision) return res.status(409).json({ error: '模板、验证集或引擎已变化，请重新打开批量回测。' });
+    if (req.body?.revision !== plan.revision) return res.status(409).json({ error: repair ? '复核、题集、模板或模型已变化，请重新生成修复草稿。' : '模板、验证集或引擎已变化，请重新打开批量回测。' });
     const { approval } = req.body;
     const head = plan.head;
     const numbers: number[] = approval !== undefined ? [plan.active, head + 1] :
@@ -140,18 +151,36 @@ export function backtestRouter(db: WorkbenchDB) {
     if (plan.mode === 'gemini' && (!settings.geminiApiKey.trim() || req.body.confirmCloud !== true)) {
       return res.status(400).json({ error: '请配置密钥并确认云端发送范围。' });
     }
+    const critical: QuestionReview[] = [];
     if (approval !== undefined) {
       if (approval?.confirmed !== true) return res.status(400).json({ error: '需要确认修改内容。' });
-      if (!plan.last || approval.rankingAt !== plan.last.at) return res.status(409).json({ error: '排名已更新，请重新查看建议。' });
+      if (!repair && (!plan.last || approval.rankingAt !== plan.last.at)) return res.status(409).json({ error: '排名已更新，请重新查看建议。' });
       const minimum = approval.minimum === undefined ? plan.minimum : approval.minimum;
       if (!Number.isFinite(minimum) || minimum < 0 || minimum > 100) {
         return res.status(400).json({ error: '上线门槛须为 0 到 100 之间的百分数。' });
+      }
+      const requested = approval.critical === undefined
+        ? plan.questions.filter(q => q.minimum !== undefined) : approval.critical;
+      if (!Array.isArray(requested) || requested.length > plan.questions.length) {
+        return res.status(400).json({ error: '关键问题设置无效。' });
+      }
+      for (const item of requested) {
+        const question = plan.questions.find(q => q.key === item?.key);
+        if (!question || critical.some(q => q.key === question.key) || !Number.isFinite(item.minimum) ||
+            item.minimum < 0 || item.minimum > 100) {
+          return res.status(400).json({ error: '请选择不同的有效问题并填写 0 到 100 之间的门槛。' });
+        }
+        const minSamples = item.minSamples === undefined ? question.minSamples ?? 1 : item.minSamples;
+        if (!question.samples || !validSampleMinimum(minSamples)) {
+          return res.status(400).json({ error: '「' + question.name + '」' + sampleIssue(question.samples, minSamples) + '。' });
+        }
+        critical.push({ ...question, minimum: item.minimum, minSamples });
       }
       const previous = db.versionSnapshot(id, plan.active)!;
       const rules = applyCriteria(previous, plan.suggestions, approval.changes);
       if (!rules) return res.status(400).json({ error: '请选择有效且有变化的判断标准。' });
       db.stageCandidate({ ...previous, rules }, {
-        base: plan.active, minimum, mode: plan.mode, model: plan.model, sets: validationGroups.map(g => g.set.id),
+        critical, repair: repair || undefined, base: plan.active, minimum, mode: plan.mode, model: plan.model, sets: validationGroups.map(g => g.set.id),
       });
     }
     running = true;
@@ -165,6 +194,7 @@ export function backtestRouter(db: WorkbenchDB) {
       const adapter = createAdapter(settings);
       const limiter = quotaLimiter(db, plan);
       const entries = [];
+      const questionScores = new Map(critical.map(q => [q.key, { before: 0, after: 0 }]));
       const evaluations = approval ? [...groups, ...validationGroups] : groups;
       let completed = 0;
       for (const number of numbers) {
@@ -180,8 +210,15 @@ export function backtestRouter(db: WorkbenchDB) {
           controller.signal.throwIfAborted();
           const examples = [...new Set(pairs.map(p => p.rule))].flatMap(r => r.examples).filter(personal).length;
           const run = report({ ...plan, samples: cases.map(c => c.sample), examples }, template, results);
-          if (set.purpose === 'validation') validation.set(set.id, run.correct);
-          else runs.push({ set, run });
+          if (set.purpose === 'validation') {
+            validation.set(set.id, run.correct);
+            for (const { key, sample } of cases) {
+              const score = questionScores.get(key);
+              if (score && run.predictions[sample.id] === sample.expected) {
+                score[number === plan.active ? 'before' : 'after']++;
+              }
+            }
+          } else runs.push({ set, run });
         }
         entries.push({ template, number, runs, validation });
       }
@@ -194,7 +231,7 @@ export function backtestRouter(db: WorkbenchDB) {
         setId: set.id, name: set.name, size: set.size, base: plan.active, target: head + 1, mode: plan.mode, model: plan.model,
         before: before.validation.get(set.id)!, after: after.validation.get(set.id)!,
       })) : [];
-      emit({ ranking: db.saveRanking(key, entries, rankingMistakes(groups, entries), approval ? plan.active : undefined, scores) });
+      emit({ ranking: db.saveRanking(key, entries, rankingMistakes(groups, entries), approval ? plan.active : undefined, scores, questionScores) });
     } catch (err) {
       if (!controller.signal.aborted) emit({ error: err instanceof Error ? err.message : '批量回测失败。' });
     } finally {

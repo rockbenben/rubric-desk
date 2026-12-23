@@ -61,7 +61,55 @@ export interface ReleasePerformance {
   actual: Counts;
 }
 
+export interface ReviewCount {
+  correct: number;
+  reviewed: number;
+}
+
+export interface AccuracyTrend {
+  current: ReviewCount;
+  previous: ReviewCount;
+  points: Array<ReviewCount & { label: string }>;
+}
+
+export interface DeclineSettings {
+  points: number;
+  minSamples: number;
+}
+
+export interface ReviewMistake {
+  question: string;
+  material: string;
+  expected: string;
+  predicted: string;
+  preview: string;
+  time: number;
+}
+
+export interface ErrorGroup {
+  ruleKey?: string;
+  label: string;
+  previous: { errors: number; reviewed: number };
+  current: { errors: number; reviewed: number };
+  contribution: number;
+  advice: string[];
+  mistakes: number[];
+}
+
+export interface DeclineAnalysis {
+  questions: ErrorGroup[];
+  materials: ErrorGroup[];
+  directions: ErrorGroup[];
+  mistakes: ReviewMistake[];
+  recentErrors: number;
+}
+
 export interface ReleaseMonitor {
+  analysis?: DeclineAnalysis;
+  decline: DeclineSettings & { warning: boolean; drop?: number };
+  minSamples: number;
+  trends: Record<'week' | 'month' | 'hundred', AccuracyTrend>;
+  undated: number;
   minimum: number;
   head: number;
   versions: ReleasePerformance[];
@@ -83,6 +131,7 @@ export function countAnswer(counts: Counts, rule: Rule, result: DecisionResult, 
   }
   counts.reviewed++;
   if (expected === predicted) counts.correct++;
+  return expected === predicted;
 }
 
 export interface ExamplePool {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { ReleaseScores } from './CriteriaReview';
 import { VersionRankingPanel } from './VersionRankingPanel';
 import { X } from 'lucide-react';
 import type { ProcessingScheme, RuleExample, SchemeVersion, VersionDetail, VersionScore } from '../../shared/types';
@@ -175,9 +176,8 @@ export function VersionHistory({ template, reload, close }: {
         <strong>上线审核 · 正式版 V{active} → 候选版 V{head}</strong>
         <button className="btn btn-primary" disabled={pending || !!review.blocked} onClick={publish}>确认上线 V{head}</button>
       </div>
-      <p>独立验证准确率 {review.size && review.correct !== undefined ?
-        Number((100 * review.correct / review.size).toFixed(3)) + '%（' + review.correct + '/' + review.size + '）' : '暂无完整成绩'}
-        {' · 门槛 '}{review.minimum}% · <b className={review.blocked ? 'loss' : 'gain'}>{review.blocked ?? '已达标，等待确认'}</b></p>
+      <ReleaseScores review={review}/>
+      <p><b className={review.blocked ? 'loss' : 'gain'}>{review.blocked ?? '已达标，等待确认'}</b></p>
       <small>{review.mode === 'mock' ? '本地模拟成绩仅用于验证流程，不能证明真实模型效果。' : review.model + ' · '}
         确认前快速判断和批量处理继续使用 V{active}。</small>
     </section>}

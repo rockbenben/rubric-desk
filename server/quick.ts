@@ -33,6 +33,7 @@ export function quickRouter(db: WorkbenchDB) {
       return res.status(400).json({ error: '请选择有效结论' });
     }
     record.reviews[ruleId] = verdict.trim();
+    (record.reviewedAt ??= {})[ruleId] = new Date().toISOString();
     db.saveQuick(record);
     res.json(record);
   });

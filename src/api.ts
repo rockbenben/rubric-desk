@@ -1,5 +1,5 @@
 import type { ValidationScore, CriteriaApproval, HoldoutInfo, RankingPlan, RankingEvent, TestEvent, TestPlan } from '../shared/backtest';
-import type { ExamplePool, TemplateStats } from '../shared/learning';
+import type { DeclineSettings, ExamplePool, TemplateStats } from '../shared/learning';
 import type { QuickInput, QuickRecord } from '../shared/quick';
 import type {
   AppSettings,
@@ -261,20 +261,23 @@ export const api = {
     });
     await readEvents(response, emit);
   },
+  repairPlan: (id: string) => request<RankingPlan>(`/api/backtests/${id}/repair`),
   rankingPlan: (id: string, ids: string[]) => request<RankingPlan>(`/api/backtests/${id}/sets/${ids.join(',')}/versions`),
   rankVersions: async (id: string, plan: RankingPlan, numbers: number[], signal: AbortSignal,
     emit: (event: RankingEvent) => void, approval?: CriteriaApproval) => {
-    const response = await fetch(`/api/backtests/${id}/sets/${plan.sets.map(s => s.id).join(',')}/versions`, {
+    const path = plan.repair ? 'repair' : `sets/${plan.sets.map(s => s.id).join(',')}/versions`;
+    const response = await fetch(`/api/backtests/${id}/${path}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
       body: JSON.stringify({ numbers, approval, revision: plan.revision, confirmCloud: plan.mode === 'gemini' }),
     });
     await readEvents(response, emit);
   },
-  saveWarning: (id: string, minimum: number) =>
-    request<{ minimum: number }>(`/api/schemes/${id}/warning`, {
-      method: 'PUT', body: JSON.stringify({ minimum }),
+  saveWarning: (id: string, minimum: number, minSamples: number, decline: DeclineSettings) =>
+    request<{ minimum: number; minSamples: number; decline: DeclineSettings }>(`/api/schemes/${id}/warning`, {
+      method: 'PUT', body: JSON.stringify({ minimum, minSamples, decline }),
     }),
-  templateStats: () => request<TemplateStats>('/api/template-stats'),
+  templateStats: (id?: string) => request<TemplateStats>('/api/template-stats' +
+    (id ? '?analysis=' + encodeURIComponent(id) : '')),
   versions: (id: string) => request<SchemeVersion[]>(`/api/schemes/${id}/versions`),
   versionDetail: (id: string, number: number) => request<VersionDetail>(`/api/schemes/${id}/versions/${number}`),
   publishVersion: (id: string, number: number) =>

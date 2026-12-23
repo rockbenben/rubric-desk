@@ -1,4 +1,4 @@
-import type { AdapterMode, ModelId, ProcessingScheme } from './types.js';
+import type { AdapterMode, ModelId, ProcessingScheme, QuestionMinimum } from './types.js';
 
 export interface TestCase {
   id: string;
@@ -161,9 +161,10 @@ export interface CriteriaSuggestion extends CriteriaChange {
 }
 
 export interface CriteriaApproval {
+  critical?: QuestionMinimum[];
   minimum?: number;
   confirmed: true;
-  rankingAt: string;
+  rankingAt?: string;
   changes: CriteriaChange[];
 }
 
@@ -181,6 +182,7 @@ export interface ValidationScore {
 }
 
 export interface VersionRanking {
+  repair?: boolean;
   validation?: ValidationScore[];
   optimizedFrom?: number;
   optimizedTo?: number;
@@ -190,6 +192,8 @@ export interface VersionRanking {
 }
 
 export interface RankingPlan {
+  questions: Array<{ key: string; name: string; size: number; samples: number; minimum?: number; minSamples?: number }>;
+  repair?: { excluded: number };
   revision: string;
   set: HoldoutInfo;
   sets: HoldoutInfo[];
