@@ -5,7 +5,7 @@ import { answers, reviewedAnswer } from '../../shared/learning.js';
 import { sha256, type WorkbenchDB } from '../db.js';
 import { historyRows, type HistoryRow } from '../templateStats.js';
 import { resolveModelId } from '../adapters/geminiDecision.js';
-import { applyLocalPiiRedaction, buildCloudPayload } from './payloadBuilder.js';
+import { applyLocalPiiRedaction, buildCloudPayload, canonical } from './payloadBuilder.js';
 
 type Input = string | ContentBlock[];
 export interface Pair {
@@ -18,7 +18,7 @@ export interface Pair {
 export const personal = (example: RuleExample) => example.expected !== undefined;
 export const redact = (text: string) =>
   applyLocalPiiRedaction(text, { maskPhone: true, maskEmail: true, maskIdCard: true }).text;
-export const canonical = (text: string) => redact(text).normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+export { canonical };
 
 export function criteria(rule: Rule) {
   const scale = rule.questionType === 'noul' ? [rule.noulThreshold ?? 0.5, rule.noulCriteria] :
@@ -59,7 +59,7 @@ export function inputFingerprints(original: string, input: Input) {
 }
 
 // Inputs sharing a source, normalized text or attachment must stay on the same side.
-export function groupMaterials(pairs: Pick<Pair, 'sample' | 'guards'>[]) {
+export function groupMaterials(pairs: Array<{ sample: Pick<TestCase, 'id' | 'materialGroup'>; guards: string[] }>) {
   const owner = new Map<string, number>();
   const parent = pairs.map((_, i) => i);
   function root(i: number) {
@@ -79,7 +79,15 @@ export function groupMaterials(pairs: Pick<Pair, 'sample' | 'guards'>[]) {
   pairs.forEach(({ sample }, i) => { sample.materialGroup = pairs[root(i)].sample.id; });
 }
 
-export function prepareBacktest(db: WorkbenchDB, template: ProcessingScheme, pool = false) {
+export interface PendingReview {
+  row: HistoryRow;
+  input: Input;
+  guards: string[];
+  sample: Pick<TestCase, 'id' | 'materialGroup'>;
+}
+
+export function prepareBacktest(db: WorkbenchDB, template: ProcessingScheme, pool = false,
+  pending?: { keys: Set<string>; rows: PendingReview[] }) {
   const settings = db.getSettings();
   const rules = template.rules.filter(rule => rule.enabled && (pool || rule.examples.some(personal)));
   const examples = rules.flatMap(rule => rule.examples);
@@ -105,7 +113,8 @@ export function prepareBacktest(db: WorkbenchDB, template: ProcessingScheme, poo
     const isExample = sourceItems.has(result.itemId);
     const target = rules.find(rule => rule.key === row.key && (templateId === template.id ||
       (templateId && (rule.templateSource?.id === templateId || rule.examples.some(e => e.sourceTemplateId === templateId)))));
-    if (!isExample && (!target || !raw)) continue;
+    const unreviewed = pending?.keys.has(row.key) && !row.flagged && !result.isTrial && raw === undefined;
+    if (!isExample && (!target || (!raw && !unreviewed))) continue;
     const restored = restoreInput(db, row);
     if (!restored) {
       if (target && raw) skipped.unavailable++;
@@ -118,13 +127,17 @@ export function prepareBacktest(db: WorkbenchDB, template: ProcessingScheme, poo
       if (target && raw) skipped.used++;
       continue;
     }
-    if (!target || !raw) continue;
+    if (!target) continue;
+    const guards = [result.itemId, ...siblings.get(result.itemId)!, ...fingerprints.map(sha256)];
+    if (unreviewed && criteria(row.rule) === criteria(target) && !guards.some(key => reserved.has(key))) {
+      pending!.rows.push({ row, input, guards, sample: { id: result.id } });
+    }
+    if (!raw) continue;
     const expected = reviewedAnswer(row.rule, result, raw);
     if (!expected || criteria(row.rule) !== criteria(target) || !answers(target).includes(expected)) {
       skipped.incompatible++;
       continue;
     }
-    const guards = [result.itemId, ...siblings.get(result.itemId)!, ...fingerprints.map(sha256)];
     candidates.push({ rule: target, input, fingerprints, guards, sample: {
       id: result.id, createdAt: result.createdAt, expected, question: target.name,
       source: quick ? 'quick' : 'batch', originalMode: row.mode,
@@ -150,6 +163,10 @@ export function prepareBacktest(db: WorkbenchDB, template: ProcessingScheme, poo
     }
     seen.add(key);
     pairs.push(pair);
+  }
+  if (pending) {
+    const excluded = new Set([...used].map(sha256));
+    pending.rows = pending.rows.filter(p => !p.guards.some(key => excluded.has(key)));
   }
   if (pool) groupMaterials(pairs);
   const mode = settings.adapterMode;

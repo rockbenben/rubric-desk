@@ -133,7 +133,7 @@ export function CriteriaReview({ plan, pending, size, onApprove }: {
           </>}
         </div>)}
         {!validRates && <small role="alert">单项门槛须为 0 至 100 之间的百分数。</small>}
-        {short && <p>样本不足，准确率达标也不能上线。请在「独立测试集」中新建独立验证集，补足后重新生成候选版并验收。</p>}
+        {short && <p>样本不足，准确率达标也不能上线。有验证题时可先回测，再在上线审核中一键补充材料。没有验证题时请先新建独立验证集。</p>}
       </fieldset>
       <p>确认后创建候选版 V{plan.head + 1}，用相同模型重测修改前后两版，每版 {size} 道测试题和 {plan.validation.size} 道验证题，共 {2 * (size + plan.validation.size)} 次判断。
         停止回测也会保留新版本。{!valid && '请勾选有修改的问题，填写标准并检查阈值。'}</p>

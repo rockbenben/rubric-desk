@@ -8,6 +8,10 @@ import type {
   PiiRedactionConfig,
 } from '../../shared/types.js';
 
+export const canonical = (text: string) => applyLocalPiiRedaction(text, {
+  maskPhone: true, maskEmail: true, maskIdCard: true,
+}).text.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+
 const PHONE_RE = /(?<!\d)(?:(?:\+?86[-\s]?)?1[3-9]\d{9})(?!\d)/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const ID_CARD_RE = /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g;

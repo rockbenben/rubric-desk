@@ -1,3 +1,6 @@
+import { priorityPlan, rankPending, savePriority } from './engine/priorityReview.js';
+import { prepareSupplement, supplementPool } from './engine/supplement.js';
+import type { SupplementEvent } from '../shared/backtest.js';
 import { sampleIssue, validSampleMinimum } from '../shared/release.js';
 import type { QuestionReview } from '../shared/types.js';
 import { applyCriteria } from './engine/criteriaSuggestions.js';
@@ -118,6 +121,88 @@ export function backtestRouter(db: WorkbenchDB) {
     }
     return res.json(db.restoreRules(info.id, template, plan, rules, undo));
   });
+  router.all('/:id/priority', (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'POST') return res.sendStatus(405);
+    const item = req.method === 'POST' ? req.body?.item : req.query.item;
+    let pool;
+    try {
+      pool = supplementPool(db, req.params.id, true);
+    } catch (err) {
+      return res.status(409).json({ error: err instanceof Error ? err.message : '请刷新复核列表。' });
+    }
+    const { plan, rows } = priorityPlan(pool.latest.number, pool, rankPending(pool), item);
+    if (req.method === 'GET') return res.set('Cache-Control', 'no-store').json(plan);
+    if (!rows || item !== plan.selected?.id || req.body?.revision !== plan.selected?.revision) {
+      return res.status(409).json({ error: '材料、复核状态或样本缺口已变化，请刷新推荐。' });
+    }
+    if (!savePriority(db, rows, req.body.choices)) return res.status(400).json({ error: '请选择有效的人工答案。' });
+    return res.json({ saved: req.body.choices.length });
+  });
+  router.all('/:id/supplement', async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'POST') return res.sendStatus(405);
+    if (running) return res.status(409).json({ error: '已有回测在运行。' });
+    const { id } = req.params;
+    let prepared;
+    try {
+      prepared = prepareSupplement(db, id);
+    } catch (err) {
+      return res.status(409).json({ error: err instanceof Error ? err.message : '无法推荐验证材料。' });
+    }
+    const { plan, settings, set, cases, groups, live, candidate, guards, review } = prepared;
+    if (req.method === 'GET') return res.set('Cache-Control', 'no-store').json(plan);
+    if (req.body?.confirmed !== true || !cases.length) return res.status(400).json({ error: '请先确认推荐材料。' });
+    if (req.body.revision !== plan.revision) return res.status(409).json({ error: '推荐或候选版已变化，请重新查看。' });
+    if (plan.mode === 'gemini' && (!settings.geminiApiKey.trim() || req.body.confirmCloud !== true)) {
+      return res.status(400).json({ error: '请配置密钥并确认云端发送范围。' });
+    }
+    running = true;
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+    res.set({ 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store, no-transform' });
+    res.flushHeaders();
+    const emit = (event: SupplementEvent) => res.write(JSON.stringify(event) + '\n');
+    try {
+      const adapter = createAdapter(settings);
+      const limiter = quotaLimiter(db, plan);
+      const questionScores = new Map(review.critical!.map(q => [q.key, { before: 0, after: 0 }]));
+      let completed = 0;
+      const scores = [];
+      for (const group of groups) {
+        const score = { at: new Date().toISOString(), base: plan.base, target: plan.target,
+          setId: group.set.id, name: group.set.name, mode: plan.mode, model: plan.model, size: group.set.size,
+          before: 0, after: 0 };
+        for (const side of ['before', 'after'] as const) {
+          const version = side === 'before' ? plan.base : plan.target;
+          const template = side === 'before' ? live : candidate;
+          const { pairs } = matchCases(template, group.set, group.cases, guards);
+          const results = await runPairs(db, { ...plan, holdout: group.set }, pairs, adapter, controller.signal,
+            () => emit({ completed: ++completed, version }), limiter);
+          controller.signal.throwIfAborted();
+          const run = report({ ...plan, samples: group.cases.map(c => c.sample), examples: 0 }, template, results);
+          score[side] = run.correct;
+          for (const { key, sample } of group.cases) {
+            const q = questionScores.get(key);
+            if (q && run.predictions[sample.id] === sample.expected) q[side]++;
+          }
+        }
+        scores.push(score);
+      }
+      if (prepareSupplement(db, id).plan.revision !== plan.revision) throw new Error('推荐或候选版已变化，请重新查看。');
+      for (const q of review.critical!) {
+        const rows = groups.flatMap(g => g.cases.filter(c => c.key === q.key));
+        q.size = rows.length;
+        q.samples = new Set(rows.map(c => c.sample.materialGroup ?? c.sample.id)).size;
+      }
+      review.sets.push(set.id);
+      db.saveSupplement(set, cases, plan.target, review, scores, questionScores);
+      emit({ validated: true });
+    } catch (err) {
+      if (!controller.signal.aborted) emit({ error: err instanceof Error ? err.message : '补充验收失败。' });
+    } finally {
+      running = false;
+      res.end();
+    }
+  });
   router.all(['/:id/sets/:setId/versions', '/:id/repair'], async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'POST') return res.sendStatus(405);
     if (running && req.method === 'POST') return res.status(409).json({ error: '已有回测在运行。' });
@@ -133,8 +218,9 @@ export function backtestRouter(db: WorkbenchDB) {
     const prepared = sets.length === ids.length && rankingPlan(db, id, sets);
     if (!prepared) return res.status(404).json({ error: '模板或测试集不可用。' });
     const { plan, key, groups, settings, guards, validationGroups } = prepared;
+    const evidence: string[] = [];
     if (repair) {
-      const error = prepareRepair(db, plan, guards);
+      const error = prepareRepair(db, plan, guards, evidence);
       if (error) return res.status(409).json({ error });
       if (req.method === 'POST' && !req.body?.approval) return res.status(400).json({ error: '需要确认修复标准。' });
     }
@@ -179,6 +265,7 @@ export function backtestRouter(db: WorkbenchDB) {
       const previous = db.versionSnapshot(id, plan.active)!;
       const rules = applyCriteria(previous, plan.suggestions, approval.changes);
       if (!rules) return res.status(400).json({ error: '请选择有效且有变化的判断标准。' });
+      db.trackExposure(evidence);
       db.stageCandidate({ ...previous, rules }, {
         critical, repair: repair || undefined, base: plan.active, minimum, mode: plan.mode, model: plan.model, sets: validationGroups.map(g => g.set.id),
       });
@@ -334,6 +421,10 @@ export function backtestRouter(db: WorkbenchDB) {
     const emit = (event: TestEvent) => res.write(JSON.stringify(event) + '\n');
     try {
       // Both passes share the adapter and rate limiter. Nothing is persisted until both reports validate.
+      if (!plan.holdout) {
+        db.trackExposure(chosen.flatMap(p => p.guards));
+        db.saveSync();
+      }
       const inputs = comparison ? [...comparison.before.pairs, ...comparison.after.pairs] : retest?.pairs ?? chosen;
       const adapter = createAdapter(settings);
       const limiter = quotaLimiter(db, plan);

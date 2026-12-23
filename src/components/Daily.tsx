@@ -7,11 +7,14 @@ import { api } from '../api';
 import type { Capture } from '../../shared/capture';
 import { DesktopShortcuts } from './DesktopShortcuts';
 import { accuracy, DeclineSummary, MonitorButton, MonitorDialog } from './ReleaseMonitor';
+import { PriorityReviewDialog } from './PriorityReviewDialog';
+import { ValidationReminders } from './ValidationReminders';
 import { VersionHistory } from './VersionHistory';
 import { Holdouts } from './Holdouts';
 import { Backtest } from './Backtest';
 import { ReviewAnswer } from './ReviewAnswer';
-import type { TemplateStats, Counts } from '../../shared/learning';
+import { DailyReviewCard } from './DailyReviewCard';
+import type { DailyReviews, TemplateStats, Counts } from '../../shared/learning';
 import { TemplateEditor } from './TemplateEditor';
 
 export type Page = 'quick' | 'library' | 'batch' | 'history';
@@ -29,7 +32,8 @@ function Rate({ counts, label }: { counts?: Counts; label: string }) {
   </div>;
 }
 
-export function Daily({ page, navigate, schemes, reload, settings }: {
+export function Daily({ page, navigate, schemes, reload, settings, refreshReviews }: {
+  refreshReviews: () => Promise<void>;
   page: Page;
   navigate: (page: Page) => void;
   schemes: ProcessingScheme[];
@@ -46,7 +50,9 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('全部');
   const [stars, setStars] = useState<string[]>(() => JSON.parse(localStorage.getItem('desk-stars') || '[]'));
-  const [versions, setVersions] = useState<ProcessingScheme>();
+  const [daily, setDaily] = useState<DailyReviews>();
+  const [priority, setPriority] = useState<{ template: ProcessingScheme; target: number; daily?: DailyReviews }>();
+  const [versions, setVersions] = useState<{ template: ProcessingScheme; supplement?: number }>();
   const [holdouts, setHoldouts] = useState<ProcessingScheme>();
   const [backtest, setBacktest] = useState<ProcessingScheme>();
   const [monitorId, setMonitorId] = useState('');
@@ -71,13 +77,27 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
   useEffect(() => { api.history().then(setHistory).catch(showError); }, []);
   useEffect(() => {
     let current = true;
-    const refresh = () => api.templateStats(monitorId).then(data => {
-      if (current) setStats(data);
-    }).catch(e => { if (current) showError(e); });
+    let sequence = 0;
+    const refresh = () => {
+      const request = ++sequence;
+      void api.dashboard(monitorId).then(data => {
+        if (current && request === sequence) {
+          setStats(data.stats);
+          setDaily(data.daily);
+        }
+      }).catch(e => { if (current && request === sequence) showError(e); });
+    };
     void refresh();
     window.addEventListener('focus', refresh);
-    return () => { current = false; window.removeEventListener('focus', refresh); };
-  }, [page, history, schemes, monitorId]);
+    let timer: number;
+    function nextDay() {
+      const midnight = new Date();
+      midnight.setHours(24, 0, 0, 0);
+      timer = window.setTimeout(() => { refresh(); nextDay(); }, midnight.getTime() - Date.now() + 100);
+    }
+    nextDay();
+    return () => { current = false; window.clearTimeout(timer); window.removeEventListener('focus', refresh); };
+  }, [page, history, schemes, monitorId, settings, versions, holdouts, backtest, priority]);
   useEffect(() => { setSearch(''); }, [page]);
   const useTemplate = (id: string) => {
     if (record) {
@@ -158,9 +178,9 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
     });
   };
   const receive = (capture: Capture) => {
-    if (busy || monitorId || editor || versions || holdouts || backtest || pending || document.querySelector('.modal-backdrop') || (!record && (text || image))) {
+    if (busy || priority || monitorId || editor || versions || holdouts || backtest || pending || document.querySelector('.modal-backdrop') || (!record && (text || image))) {
       setPending(capture);
-      if (!editor && !versions && !holdouts && !backtest) {
+      if (!priority && !editor && !versions && !holdouts && !backtest) {
         navigate('quick');
         window.scrollTo(0, 0);
       }
@@ -169,6 +189,11 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
     }
   };
   const monitored = schemes.find(s => s.id === monitorId);
+  const startDaily = (plan: DailyReviews) => {
+    const task = plan.tasks[0];
+    const template = schemes.find(s => s.id === task?.templateId);
+    setPriority(template ? { template, target: task.target, daily: plan } : undefined);
+  };
   const monitor = stats?.[monitorId]?.monitor;
   const rollback = async (template: ProcessingScheme) => {
     const data = stats?.[template.id]?.monitor;
@@ -182,6 +207,33 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
     } finally { setRollingBack(false); }
   };
   return <>
+    {daily && (library || daily.tasks.length > 0 || daily.completed > 0 || daily.forecast.length > 0) &&
+      <DailyReviewCard library={library} daily={daily} schemes={schemes} start={() => startDaily(daily)} save={async limit => {
+        await api.setDailyLimit(limit);
+        const data = await api.dashboard(monitorId);
+        setStats(data.stats);
+        setDaily(data.daily);
+      }}/>}
+    <ValidationReminders stats={stats} schemes={schemes} library={library}
+      prioritize={(template, target) => setPriority({ template, target })}
+      open={(template, supplement) => setVersions({ template, supplement })}/>
+    {priority && <PriorityReviewDialog key={priority.daily?.tasks[0].results.join(',')} daily={priority.daily} id={priority.template.id} name={priority.template.name} target={priority.target}
+      close={() => setPriority(undefined)} supplement={() => {
+        setVersions({ template: priority.template, supplement: priority.target });
+        setPriority(undefined);
+      }} refresh={async () => {
+        const [list, current] = await Promise.all([api.history(), record && api.getQuick(record.id), refreshReviews()]);
+        setHistory(list);
+        if (current) setRecord(current);
+        if (priority.daily) {
+          const data = await api.dashboard();
+          setDaily(data.daily);
+          setStats(data.stats);
+          startDaily(data.daily);
+        }
+      }}/>}
+    {versions && <VersionHistory template={versions.template} supplement={versions.supplement}
+      reload={reload} close={() => setVersions(undefined)}/>}
     {schemes.map(t => {
       const data = stats?.[t.id]?.monitor;
       if (!data || (!data.warning && !data.decline.warning)) return null;
@@ -315,7 +367,7 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
               </> : <small>正在读取统计…</small>}
               <small>示例 {t.rules.reduce((n, rule) => n + rule.examples.length, 0)} 条</small>
               <div className="desk-line test-link">
-                {index < 0 && <button className="plain" onClick={() => setVersions(t)}>版本历史</button>}
+                {index < 0 && <button className="plain" onClick={() => setVersions({ template: t })}>版本历史</button>}
                 <button className="plain" onClick={() => setHoldouts(t)}>独立测试集</button>
                 <button className="plain" onClick={() => setBacktest(t)}>模板回测</button>
               </div>
@@ -355,7 +407,6 @@ export function Daily({ page, navigate, schemes, reload, settings }: {
         </div>)}
       </section>
     </>}
-    {versions && <VersionHistory template={versions} reload={reload} close={() => setVersions(undefined)}/>}
     {holdouts && <Holdouts template={holdouts} reload={reload} close={() => setHoldouts(undefined)}/>}
     {backtest && <Backtest template={backtest} close={() => setBacktest(undefined)}/>}
     {editor && <TemplateEditor initial={editor.value} close={() => setEditor(undefined)} onSave={async value => {

@@ -1,7 +1,8 @@
+import { canonical } from './engine/payloadBuilder.js';
 import { releaseIssue } from '../shared/release.js';
 import type { FrozenCase } from './engine/holdout.js';
 import type { ValidationScore, RankingMistake, VersionRanking, BestScore, HoldoutInfo, HoldoutRun, TestPlan, TestSummary } from '../shared/backtest.js';
-import type { DeclineSettings } from '../shared/learning.js';
+import { reviewedAnswer, type ReviewContribution, type DeclineSettings } from '../shared/learning.js';
 import type { QuickRecord } from '../shared/quick.js';
 import fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
@@ -21,6 +22,7 @@ import type {
   ReleaseReview,
   VersionDetail,
   VersionScore,
+  RuleExample,
   RawSourceRecord,
   WorkspaceSummary,
 } from '../shared/types.js';
@@ -82,6 +84,23 @@ export class WorkbenchDB {
       this.db = new SQL.Database();
     }
     this.migrate();
+    if (!this.queryOne("SELECT k FROM app_settings WHERE k='review-activity'")) {
+      this.backfillReviewActivity();
+      this.exec("INSERT INTO app_settings (k,v) VALUES ('review-activity','1')");
+    }
+    if (!this.queryOne("SELECT k FROM app_settings WHERE k='validation-history'")) {
+      // Old free-form runs retained totals only. Keep the last possible exposure date per template.
+      const legacy = this.queryAll<{ k: string; v: string }>("SELECT k,v FROM app_settings WHERE k LIKE 'backtest:%'")
+        .map(row => [row.k.slice(9), JSON.parse(row.v).at]);
+      for (const row of this.queryAll<{ snapshot: string }>('SELECT snapshot FROM scheme_versions WHERE examples > 0')) {
+        this.trackExamples((JSON.parse(row.snapshot) as ProcessingScheme).rules.flatMap(r => r.examples));
+      }
+      for (const w of this.listWorkspaces()) this.trackExamples(this.listRules(w.id).flatMap(r => r.examples));
+      const repairs = this.queryAll<{ id: string; at: string; review: string }>(
+        'SELECT r.scheme_id AS id,v.at,r.review FROM release_reviews r JOIN scheme_versions v ON r.scheme_id=v.scheme_id AND r.number=v.number')
+        .filter(row => JSON.parse(row.review).repair).map(row => [row.id, row.at]);
+      this.exec("INSERT INTO app_settings (k,v) VALUES ('validation-history',?)", [JSON.stringify({ legacy, repairs })]);
+    }
     for (const scheme of this.listSchemes()) {
       if (!this.versionHead(scheme.id)) this.addVersion(scheme, '升级时的模板');
     }
@@ -90,6 +109,13 @@ export class WorkbenchDB {
 
   private migrate(): void {
     this.db.run(`
+      CREATE TABLE IF NOT EXISTS review_activity (
+        kind TEXT NOT NULL, ref TEXT NOT NULL, at INTEGER NOT NULL,
+        amount INTEGER NOT NULL DEFAULT 1, closed INTEGER NOT NULL DEFAULT 0,
+        passed INTEGER NOT NULL DEFAULT 0, simulated INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(kind, ref)
+      );
+      CREATE INDEX IF NOT EXISTS idx_activity_at ON review_activity(at);
       CREATE TABLE IF NOT EXISTS workspaces (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -205,6 +231,7 @@ export class WorkbenchDB {
         input_tokens INTEGER NOT NULL DEFAULT 0
       );
 
+      CREATE TABLE IF NOT EXISTS validation_exclusions (fingerprint TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS holdouts (
         id TEXT PRIMARY KEY, info TEXT NOT NULL, cases_json TEXT NOT NULL, guards TEXT NOT NULL
       );
@@ -318,6 +345,115 @@ export class WorkbenchDB {
     stmt.run(params as (string | number | Uint8Array | null)[]);
     stmt.free();
     this.scheduleSave();
+  }
+
+  reviewContributions(now = new Date()): ReviewContribution[] {
+    return ([7, 30] as const).map(days => {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1);
+      const counts = { days, quick: 0, batch: 0, daily: 0, samples: 0, closed: 0, passed: 0, simulated: 0 };
+      const rows = this.queryAll<{ kind: 'quick' | 'batch' | 'daily' | 'samples'; amount: number;
+        closed: number; passed: number; simulated: number }>(
+        `SELECT kind, SUM(amount) amount, SUM(closed) closed, SUM(passed) passed, SUM(simulated) simulated
+         FROM review_activity WHERE at BETWEEN ? AND ? GROUP BY kind`, [start.getTime(), now.getTime()]);
+      for (const row of rows) {
+        counts[row.kind] = row.amount;
+        counts.closed += row.closed;
+        counts.passed += row.passed;
+        counts.simulated += row.simulated;
+      }
+      return counts;
+    });
+  }
+
+  private trackReview(kind: 'quick' | 'batch', item: string, at: number) {
+    if (!Number.isFinite(at) || at > Date.now()) return;
+    // Only the latest manual answer is needed for distinct material counts in both windows.
+    this.exec(`INSERT INTO review_activity(kind,ref,at) VALUES (?,?,?)
+      ON CONFLICT(kind,ref) DO UPDATE SET at=MAX(at,excluded.at)`, [kind, sha256(item), at]);
+  }
+
+  private trackQuick(record: QuickRecord) {
+    if (!record.reviewedAt) return;
+    let latest = -Infinity;
+    for (const [i, result] of record.results.entries()) {
+      const rule = record.template.rules[i];
+      const time = Date.parse(record.reviewedAt[result.ruleId]);
+      if (time > latest && time <= Date.now() && !result.isTrial && rule &&
+          reviewedAnswer(rule, result, record.reviews[result.ruleId])) latest = time;
+    }
+    if (Number.isFinite(latest)) this.trackReview('quick', record.id, latest);
+  }
+
+  private trackBatchReviews(id?: string) {
+    const rows = this.queryAll<{ item: string; at: string }>(
+      `SELECT h.item_id item, MAX(h.updated_at) at FROM human_reviews h
+       JOIN decision_results d ON d.id=h.result_id AND d.workspace_id=h.workspace_id
+       WHERE h.automatic=0 AND d.is_trial=0 AND (h.status='approved' OR
+         (h.status='overridden' AND TRIM(h.override_verdict)<>''))
+         ${id ? 'AND h.id=?' : ''} GROUP BY h.item_id`, id ? [id] : []);
+    for (const row of rows) this.trackReview('batch', row.item, Date.parse(row.at));
+  }
+
+  private trackDaily({ date, completed }: ReturnType<WorkbenchDB['dailyReviews']>) {
+    if (!completed.length) return;
+    this.exec(`INSERT OR REPLACE INTO review_activity(kind,ref,at,amount) VALUES ('daily',?,?,?)`,
+      [date, Date.parse(date + 'T00:00:00'), completed.length]);
+  }
+
+  private trackSupplement(set: HoldoutInfo, at: number, before: Map<string, number>, review: ReleaseReview,
+    final = true) {
+    let added = 0;
+    let closed = 0;
+    for (const q of review.critical ?? []) {
+      const need = (q.minSamples ?? 1) - (before.get(q.key) ?? 0);
+      if (need <= 0) continue;
+      const remaining = Math.max(0, (q.minSamples ?? 1) - (q.samples ?? q.size));
+      added += Math.max(0, need - remaining);
+      if (!remaining) closed++;
+    }
+    if (!added || !Number.isFinite(at)) return;
+    const passed = final && !releaseIssue(review);
+    this.exec(`INSERT OR IGNORE INTO review_activity(kind,ref,at,amount,closed,passed,simulated)
+      VALUES ('samples',?,?,?,?,?,?)`, [set.id, at, added, closed, Number(passed), Number(passed && review.mode === 'mock')]);
+  }
+
+  private backfillReviewActivity() {
+    for (const record of this.listQuick()) this.trackQuick(record);
+    this.trackBatchReviews();
+    this.trackDaily(this.dailyReviews());
+    // Older supplements were appended to the candidate's validation sets in order.
+    // Require the matching version, paired score and generated set position, not just its name.
+    const sets = new Map(this.listHoldouts().map(set => [set.id, set]));
+    for (const scheme of this.listSchemes()) {
+      for (const { number, review, at } of this.listVersions(scheme.id)) {
+        if (!review?.critical?.length) continue;
+        const questions = review.critical;
+        for (let i = review.sets.length - 1; i > 0; i--) {
+          const set = sets.get(review.sets[i]);
+          if (!set || set.templateId !== scheme.id || set.purpose !== 'validation' ||
+              set.name !== 'V' + number + ' 补充验证 · 第 ' + (i + 1) + ' 套' || set.createdAt < at) break;
+          const score = this.validationScores(scheme.id, set.id).find(s => s.target === number && s.base === review.base);
+          if (!score || score.size !== set.size || score.at < set.createdAt) break;
+          const cases = this.holdoutCases(set.id);
+          const before = new Map(questions.map(q => [q.key, (q.samples ?? q.size) -
+            new Set(cases.filter(c => c.key === q.key).map(c => c.sample.materialGroup ?? c.sample.id)).size]));
+          if (cases.length !== set.size || [...before.values()].some(n => n < 0)) break;
+          this.trackSupplement(set, Date.parse(set.createdAt), before, review, i === review.sets.length - 1);
+          for (const q of questions) q.samples = before.get(q.key);
+        }
+      }
+    }
+  }
+
+  dailyReviews(): { date: string; limit: number; completed: string[]; tasks: { item: string; results: string[]; started?: boolean }[] } {
+    const row = this.queryOne<{ v: string }>("SELECT v FROM app_settings WHERE k='daily-reviews'");
+    return row ? JSON.parse(row.v) : { date: '', limit: 10, completed: [], tasks: [] };
+  }
+
+  saveDailyReviews(value: ReturnType<WorkbenchDB['dailyReviews']>) {
+    this.trackDaily(value);
+    this.exec("INSERT OR REPLACE INTO app_settings (k,v) VALUES ('daily-reviews',?)", [JSON.stringify(value)]);
+    this.saveSync();
   }
 
   getSettings(): AppSettings {
@@ -695,6 +831,7 @@ export class WorkbenchDB {
     source?: DecisionRule['templateSource'],
   ): DecisionRule {
     const now = new Date().toISOString();
+    this.trackExamples(input.examples ?? []);
     const id = uid('rule');
     let cleanKey = (input.key || id)
       .replace(/[^A-Za-z0-9_-]/g, '_')
@@ -746,6 +883,7 @@ export class WorkbenchDB {
       patch.choiceCriteria !== undefined ||
       patch.scoreCriteria !== undefined ||
       patch.examples !== undefined;
+    if (patch.examples) this.trackExamples(patch.examples);
     const nextVersion = bumpVersion ? cur.version + 1 : cur.version;
     this.exec(
       `UPDATE decision_rules
@@ -862,6 +1000,24 @@ export class WorkbenchDB {
   }
 
   saveHumanReview(input: Omit<HumanReview, 'id' | 'updatedAt'>): HumanReview {
+    const saved = this.writeHumanReview(input);
+    this.saveSync();
+    return saved;
+  }
+
+  saveHumanReviews(inputs: Omit<HumanReview, 'id' | 'updatedAt'>[]) {
+    this.db.run('BEGIN');
+    try {
+      for (const input of inputs) this.writeHumanReview(input);
+      this.db.run('COMMIT');
+    } catch (err) {
+      this.db.run('ROLLBACK');
+      throw err;
+    }
+    this.saveSync();
+  }
+
+  private writeHumanReview(input: Omit<HumanReview, 'id' | 'updatedAt'>): HumanReview {
     const now = new Date().toISOString();
     const id = uid('rev');
     this.exec(
@@ -869,7 +1025,7 @@ export class WorkbenchDB {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT id FROM decision_results WHERE item_id = ? AND rule_id = ?))`,
       [id, input.workspaceId, input.itemId, input.ruleId, input.overrideVerdict, input.status, input.note, now, input.automatic ? 1 : 0, input.itemId, input.ruleId],
     );
-    this.saveSync();
+    if (!input.automatic && input.status !== 'flagged') this.trackBatchReviews(id);
     return { ...input, id, updatedAt: now };
   }
 
@@ -894,6 +1050,7 @@ export class WorkbenchDB {
   }
 
   saveQuick(record: QuickRecord): void {
+    this.trackQuick(record);
     const { image, ...snapshot } = record;
     this.exec(`INSERT INTO quick_history (id, snapshot, image, created_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET snapshot = excluded.snapshot`,
@@ -1073,6 +1230,7 @@ export class WorkbenchDB {
   }
 
   private addVersion(template: ProcessingScheme, reason: string) {
+    this.trackExamples(template.rules.flatMap(r => r.examples ?? []));
     const count = template.rules.reduce((n, r) => n + (r.examples?.length ?? 0), 0);
     this.exec('INSERT INTO scheme_versions (scheme_id, number, at, reason, examples, snapshot) VALUES (?, ?, ?, ?, ?, ?)',
       [template.id, this.versionHead(template.id) + 1, template.updatedAt, reason, count, JSON.stringify(template)]);
@@ -1156,6 +1314,24 @@ export class WorkbenchDB {
     return saved;
   }
 
+  private trackExamples(examples: RuleExample[]) {
+    this.trackExposure(examples.flatMap(e => [e.sourceItemId, e.sourceId, e.text && sha256(canonical(e.text))]
+      .filter((s): s is string => !!s)));
+  }
+
+  trackExposure(guards: string[]) {
+    for (const key of new Set(guards)) {
+      this.exec('INSERT OR IGNORE INTO validation_exclusions (fingerprint) VALUES (?)', [sha256(key)]);
+    }
+  }
+
+  validationHistory() {
+    const saved = this.queryOne<{ v: string }>("SELECT v FROM app_settings WHERE k='validation-history'")!;
+    const history: { legacy: [string, string][]; repairs: [string, string][] } = JSON.parse(saved.v);
+    const used = new Set(this.queryAll<{ fingerprint: string }>('SELECT fingerprint FROM validation_exclusions').map(r => r.fingerprint));
+    return { ...history, used };
+  }
+
   listHoldouts(): HoldoutInfo[] {
     return this.queryAll<{ info: string }>('SELECT info FROM holdouts ORDER BY rowid DESC')
       .map(row => JSON.parse(row.info));
@@ -1167,10 +1343,14 @@ export class WorkbenchDB {
   }
 
   addHoldout(info: HoldoutInfo, cases: FrozenCase[]): void {
+    this.insertHoldout(info, cases);
+    this.saveSync();
+  }
+
+  private insertHoldout(info: HoldoutInfo, cases: FrozenCase[]) {
     const guards = [...new Set(cases.flatMap(c => c.guards))];
     this.exec('INSERT INTO holdouts (id, info, cases_json, guards) VALUES (?, ?, ?, ?)',
       [info.id, JSON.stringify(info), JSON.stringify(cases), JSON.stringify(guards)]);
-    this.saveSync();
   }
 
   holdoutCases(id: string): FrozenCase[] {
@@ -1261,21 +1441,10 @@ export class WorkbenchDB {
         [template.id, setId, mode, model, JSON.stringify(ranking)]);
       if (validation.length) {
         ranking.validation = validation.map(s => ({ ...s, at: ranking.at }));
-        for (const score of ranking.validation) {
-          this.exec('INSERT INTO validation_scores (scheme_id, set_id, base, score) VALUES (?, ?, ?, ?)',
-            [template.id, score.setId, (score.target ?? score.base + 1) - 1, JSON.stringify(score)]);
-        }
         const target = entries[1].number;
         const review = this.versionReview(template.id, target);
-        if (review && review.sets.length === validation.length &&
-            review.sets.every(id => validation.some(s => s.setId === id))) {
-          review.before = validation.reduce((sum, s) => sum + s.before, 0);
-          for (const question of review.critical ?? []) Object.assign(question, questionScores.get(question.key));
-          review.correct = validation.reduce((sum, s) => sum + s.after, 0);
-          review.size = validation.reduce((sum, s) => sum + s.size, 0);
-          this.exec('UPDATE release_reviews SET review=? WHERE scheme_id=? AND number=?',
-            [JSON.stringify(review), template.id, target]);
-        }
+        if (!review) throw new Error('候选版审核记录不存在。');
+        this.writeValidation(template.id, target, review, ranking.validation, questionScores);
       }
       this.db.run('COMMIT');
     } catch (e) {
@@ -1284,6 +1453,39 @@ export class WorkbenchDB {
     }
     this.saveSync();
     return ranking;
+  }
+
+  private writeValidation(id: string, target: number, review: ReleaseReview, scores: ValidationScore[],
+    questionScores: Map<string, { before: number; after: number }>) {
+    if (review.sets.length !== scores.length || !review.sets.every(key => scores.some(s => s.setId === key))) {
+      throw new Error('独立验证成绩不完整。');
+    }
+    for (const score of scores) {
+      this.exec('INSERT OR REPLACE INTO validation_scores (scheme_id, set_id, base, score) VALUES (?, ?, ?, ?)',
+        [id, score.setId, target - 1, JSON.stringify(score)]);
+    }
+    review.before = scores.reduce((sum, s) => sum + s.before, 0);
+    for (const question of review.critical ?? []) Object.assign(question, questionScores.get(question.key));
+    review.correct = scores.reduce((sum, s) => sum + s.after, 0);
+    review.size = scores.reduce((sum, s) => sum + s.size, 0);
+    this.exec('UPDATE release_reviews SET review=? WHERE scheme_id=? AND number=?', [JSON.stringify(review), id, target]);
+  }
+
+  saveSupplement(set: HoldoutInfo, cases: FrozenCase[], target: number, review: ReleaseReview,
+    scores: ValidationScore[], questionScores: Map<string, { before: number; after: number }>) {
+    this.db.run('BEGIN');
+    try {
+      const previous = this.versionReview(set.templateId, target);
+      const before = new Map(previous?.critical?.map(q => [q.key, q.samples ?? q.size]));
+      this.insertHoldout(set, cases);
+      this.writeValidation(set.templateId, target, review, scores, questionScores);
+      if (previous && releaseIssue(previous)) this.trackSupplement(set, Date.now(), before, review);
+      this.db.run('COMMIT');
+    } catch (err) {
+      this.db.run('ROLLBACK');
+      throw err;
+    }
+    this.saveSync();
   }
 
   recordHoldout(id: string, report: HoldoutRun, template: ProcessingScheme): void {
@@ -1330,6 +1532,7 @@ export class WorkbenchDB {
   }
 
   deleteHoldout(id: string): void {
+    this.trackExposure(this.holdoutCases(id).flatMap(c => c.guards));
     this.exec("DELETE FROM version_rankings WHERE instr(',' || set_id || ',', ',' || ? || ',') > 0", [id]);
     this.exec('DELETE FROM version_scores WHERE set_id=?', [id]);
     this.exec('DELETE FROM holdout_best WHERE set_id = ?', [id]);

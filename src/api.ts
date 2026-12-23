@@ -1,5 +1,5 @@
-import type { ValidationScore, CriteriaApproval, HoldoutInfo, RankingPlan, RankingEvent, TestEvent, TestPlan } from '../shared/backtest';
-import type { DeclineSettings, ExamplePool, TemplateStats } from '../shared/learning';
+import type { SupplementPlan, SupplementEvent, ValidationScore, CriteriaApproval, HoldoutInfo, RankingPlan, RankingEvent, TestEvent, TestPlan } from '../shared/backtest';
+import type { DailyReviews, PriorityReview, DeclineSettings, ExamplePool, TemplateStats } from '../shared/learning';
 import type { QuickInput, QuickRecord } from '../shared/quick';
 import type {
   AppSettings,
@@ -33,7 +33,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-async function readEvents<T extends TestEvent | RankingEvent>(response: Response, emit: (event: T) => void) {
+async function readEvents<T extends TestEvent | RankingEvent | SupplementEvent>(response: Response, emit: (event: T) => void) {
   if (!response.ok || !response.body) throw new Error((await response.json()).error || '无法启动回测。');
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
@@ -46,7 +46,7 @@ async function readEvents<T extends TestEvent | RankingEvent>(response: Response
       const event: T = JSON.parse(line);
       if ('error' in event) throw new Error(event.error);
       emit(event);
-      if ('summary' in event || 'report' in event || 'ranking' in event) return;
+      if ('summary' in event || 'report' in event || 'ranking' in event || 'validated' in event) return;
     }
   }
 }
@@ -261,6 +261,20 @@ export const api = {
     });
     await readEvents(response, emit);
   },
+  priority: (id: string, item?: string) =>
+    request<PriorityReview>(`/api/backtests/${id}/priority` + (item ? '?item=' + encodeURIComponent(item) : '')),
+  reviewPriority: (id: string, item: string, revision: string, choices: Array<{ id: string; value: string }>) =>
+    request<{ saved: number }>(`/api/backtests/${id}/priority`, {
+      method: 'POST', body: JSON.stringify({ item, revision, choices }),
+    }),
+  supplementPlan: (id: string) => request<SupplementPlan>(`/api/backtests/${id}/supplement`),
+  supplement: async (id: string, plan: SupplementPlan, signal: AbortSignal, emit: (event: SupplementEvent) => void) => {
+    const response = await fetch(`/api/backtests/${id}/supplement`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+      body: JSON.stringify({ confirmed: true, revision: plan.revision, confirmCloud: plan.mode === 'gemini' }),
+    });
+    await readEvents(response, emit);
+  },
   repairPlan: (id: string) => request<RankingPlan>(`/api/backtests/${id}/repair`),
   rankingPlan: (id: string, ids: string[]) => request<RankingPlan>(`/api/backtests/${id}/sets/${ids.join(',')}/versions`),
   rankVersions: async (id: string, plan: RankingPlan, numbers: number[], signal: AbortSignal,
@@ -276,8 +290,11 @@ export const api = {
     request<{ minimum: number; minSamples: number; decline: DeclineSettings }>(`/api/schemes/${id}/warning`, {
       method: 'PUT', body: JSON.stringify({ minimum, minSamples, decline }),
     }),
-  templateStats: (id?: string) => request<TemplateStats>('/api/template-stats' +
-    (id ? '?analysis=' + encodeURIComponent(id) : '')),
+  setDailyLimit: (limit: number) => request<{ limit: number }>('/api/daily-reviews', {
+    method: 'PUT', body: JSON.stringify({ limit }),
+  }),
+  dashboard: (id?: string) => request<{ stats: TemplateStats; daily: DailyReviews }>('/api/template-stats?daily=1' +
+    (id ? '&analysis=' + encodeURIComponent(id) : '')),
   versions: (id: string) => request<SchemeVersion[]>(`/api/schemes/${id}/versions`),
   versionDetail: (id: string, number: number) => request<VersionDetail>(`/api/schemes/${id}/versions/${number}`),
   publishVersion: (id: string, number: number) =>

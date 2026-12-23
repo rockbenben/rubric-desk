@@ -1,9 +1,10 @@
 import { analyzeDecline } from '../server/declineAnalysis.js';
 import { reviewTrends } from '../server/reviewTrends.js';
-import type { ExamplePool } from '../shared/learning.js';
+import { dailyReviews } from '../server/engine/dailyReviews.js';
+import type { DailyReviews, ExamplePool, PriorityReview } from '../shared/learning.js';
 import { groupMaterials, prepareBacktest } from '../server/engine/backtestPlan.js';
 import { runPairs } from '../server/backtest.js';
-import type { RankingEvent, RankingPlan } from '../shared/backtest.js';
+import type { RankingEvent, RankingPlan, SupplementPlan } from '../shared/backtest.js';
 import { mistakeKind, shuffleMaterials, splitCount, summarize, type TestEvent, type TestPlan } from '../shared/backtest.js';
 import { once } from 'node:events';
 import { addExample, exampleDestination, prediction, type TemplateStats } from '../shared/learning.js';
@@ -1582,7 +1583,8 @@ async function main() {
 
     console.log('38. Enforcing paired overall and per-question release gates across validation sets...');
     const initialGate = local.saveScheme({ ...builtin, name: '防退步', rules: ['risk', 'reply', 'other'].map(key => ({
-      ...builtin.rules[0], key, name: key, noulThreshold: 1, examples: [],
+      ...builtin.rules[0], key, name: key, noulThreshold: 1,
+      examples: key === 'reply' ? [{ id: 'personal-reply', polarity: 'positive', expected: '是', text: 'example of reply' }] : [],
     })) });
     const liveGate = local.saveScheme({ ...initialGate, name: '关键问题' }, initialGate);
     const gatePath = 'backtests/' + liveGate.id;
@@ -1669,7 +1671,201 @@ async function main() {
     await success.text();
     assert.deepEqual(local.versionReview(liveGate.id, enough.head + 1)!.critical?.map(q => [q.before, q.after, q.size, q.minSamples]),
       [[2, 2, 2, 2], [0, 2, 2, 2]]);
-    assert.equal((await gatePublish(enough.head + 1)).status, 200);
+    console.log('40. Recommending unused validation materials and revalidating the same candidate...');
+    assert.equal((await (await call(gateVersions)).json() as Array<{ review: { blocked?: string } }>)[0].review.blocked, undefined);
+    const more = await rerank();
+    const shortAgain = await createGate(more, ['reply'], [
+      { key: 'risk', minimum: 100, minSamples: 3 }, { key: 'reply', minimum: 100, minSamples: 4 },
+    ]);
+    await shortAgain.text();
+    const supplementURL = gatePath + '/supplement';
+    const recommend = async () => (await (await call(supplementURL)).json()) as SupplementPlan;
+    const supplement = (plan: SupplementPlan, confirmed = true) => call(supplementURL, { confirmed, revision: plan.revision });
+    const addReviews = async (text: string, includeRisk = false) => {
+      const q = await (await call('quick', { template: liveGate, text, mode: 'mock' })).json() as QuickRecord;
+      for (const i of includeRisk ? [0, 1] : [1]) {
+        assert.ok((await call('quick/' + q.id, { ruleId: q.results[i].ruleId, verdict: i ? '是' : '否' }, 'PATCH')).ok);
+      }
+    };
+    const deletedSet = await gateSet('test', 'previously reserved', ['', '是']);
+    local.deleteHoldout(deletedSet);
+    const usedTemplate = local.saveScheme({ ...builtin, rules: [{ ...builtin.rules[0],
+      examples: [{ id: 'former', polarity: 'positive', text: 'formerly trained' }] }] });
+    local.deleteScheme(usedTemplate.id);
+    await addReviews('previous free run');
+    const freeRun = await readPlan(gatePath);
+    const previousSample = freeRun.samples.find(s => s.preview === 'previous free run')!;
+    const priorResponse = await call(gatePath, { revision: freeRun.revision, ids: [previousSample.id] });
+    assert.ok(priorResponse.ok);
+    await priorResponse.text();
+    await addReviews('formerly trained');
+    assert.equal((await recommend()).size, 0);
+    console.log('41. Tracking distinct eligible reviews per critical question before and after revalidation...');
+    const accumulation = async () => {
+      const data = await (await call('template-stats')).json() as TemplateStats;
+      return data[liveGate.id].monitor!.validationProgress;
+    };
+    const countsForGaps = async () => (await accumulation())!.questions.map(q => [q.key, q.missing, q.available]);
+    assert.deepEqual(await countsForGaps(), [['risk', 1, 0], ['reply', 2, 0]]);
+    console.log('42. Prioritizing pending reviews across validation gaps...');
+    const pendingQuick = async (text: string, template = liveGate) =>
+      (await (await call('quick', { template, mode: 'mock', text })).json()) as QuickRecord;
+    const joint = await pendingQuick('new joint 13812345678');
+    await pendingQuick('one remaining', { ...liveGate, rules: [liveGate.rules[1]] });
+    const priorityURL = gatePath + '/priority';
+    const queue = async (item = '') => (await (await call(priorityURL + '?item=' + item)).json()) as PriorityReview;
+    const answer = (record: NonNullable<PriorityReview['selected']>, id: string, value: string) =>
+      call(priorityURL, { item: record.id, revision: record.revision, choices: [{ id, value }] });
+    const pendingPlan = await queue();
+    assert.deepEqual(pendingPlan.list.map(r => r.coverage), [2, 1]);
+    assert.deepEqual((await accumulation())!.priority, { count: 2, coverage: 2 });
+    assert.ok(!JSON.stringify(pendingPlan).includes('13812345678'));
+    console.log('43. Planning daily validation reviews and tracking distinct completed materials...');
+    const todayPlan = async () => (await (await call('template-stats?daily=1')).json() as { daily: DailyReviews }).daily;
+    const setDaily = (limit: number) => call('daily-reviews', { limit }, 'PUT');
+    const initialDay = await todayPlan();
+    assert.equal(initialDay.limit, 10);
+    assert.equal(initialDay.completed, 0);
+    assert.deepEqual(initialDay.tasks.map(t => t.results.length), [2, 1]);
+    assert.deepEqual(initialDay.forecast.map(q => [q.needed, q.added]), [[1, 1], [2, 2]]);
+    assert.ok(!JSON.stringify(initialDay).includes('joint'));
+    for (const bad of [0, -1, 1.5]) assert.equal((await setDaily(bad)).status, 400);
+    assert.ok((await setDaily(1)).ok);
+    const singleTask = await todayPlan();
+    assert.deepEqual(singleTask.tasks.map(t => t.item), [joint.id]);
+    assert.deepEqual(singleTask.forecast.map(q => q.added), [1, 1]);
+    const firstPending = pendingPlan.selected!;
+    assert.equal(firstPending.id, joint.id);
+    assert.equal((await answer(firstPending, 'other', '是')).status, 400);
+    const pendingReply = firstPending.questions.find(q => q.name === 'reply')!;
+    assert.ok((await answer(firstPending, pendingReply.id, '是')).ok);
+    assert.equal((await answer(firstPending, pendingReply.id, '否')).status, 409);
+    assert.deepEqual(await countsForGaps(), [['risk', 1, 0], ['reply', 2, 1]]);
+    const partialDay = await todayPlan();
+    assert.equal(partialDay.completed, 0);
+    assert.equal(partialDay.contributions[0].quick, initialDay.contributions[0].quick + 1);
+    assert.equal(partialDay.contributions[0].daily, 0);
+    assert.equal(partialDay.tasks[0].item, joint.id);
+    assert.equal(partialDay.tasks[0].results.length, 1);
+    assert.deepEqual(await todayPlan(), partialDay);
+    const remainingRisk = (await queue(joint.id)).selected!;
+    assert.deepEqual(remainingRisk.questions.map(q => q.name), ['risk']);
+    assert.ok((await answer(remainingRisk, remainingRisk.questions[0].id, '否')).ok);
+    assert.equal((await todayPlan()).completed, 1);
+    assert.deepEqual((await todayPlan()).tasks, []);
+    assert.equal((await todayPlan()).contributions[0].quick, partialDay.contributions[0].quick);
+    assert.ok((await setDaily(2)).ok);
+    assert.equal((await todayPlan()).tasks.length, 1);
+    await addReviews('NEW  JOINT 13812345678', true);
+    const partialPlan = await recommend();
+    assert.deepEqual(await countsForGaps(), [['risk', 1, 1], ['reply', 2, 1]]);
+    assert.ok(!JSON.stringify(await accumulation()).includes('joint'));
+    assert.deepEqual(partialPlan.gaps.map(g => [g.missing, g.added]), [[1, 1], [2, 1]]);
+    assert.equal(partialPlan.materials.length, 1);
+    assert.ok(!JSON.stringify(partialPlan).includes('13812345678'));
+    assert.ok(!JSON.stringify(partialPlan).includes('expected'));
+    const countSets = local.listHoldouts().length;
+    assert.equal((await supplement(partialPlan, false)).status, 400);
+    const reminderBatch = local.createWorkspace('验证材料积累', '');
+    const [newBatchItem] = local.insertMaterialItems(reminderBatch.id, 'sample', [{
+      ...tickets.items[0], title: 'new batch', fields: {}, primaryText: 'second fresh reply',
+    }]);
+    await call('workspaces/' + reminderBatch.id + '/apply-scheme', liveGate);
+    testRunner.startBatch(reminderBatch.id, 'force');
+    await testRunner.waitForIdle();
+    const replyRule = local.listRules(reminderBatch.id).find(r => r.templateSource?.key === 'reply')!;
+    const checkReply = { itemId: newBatchItem.id, ruleId: replyRule.id, status: 'overridden' as const, overrideVerdict: '是' };
+    local.saveHumanReview({ ...checkReply, workspaceId: reminderBatch.id, note: '', automatic: true });
+    assert.deepEqual(await countsForGaps(), [['risk', 1, 1], ['reply', 2, 1]]);
+    const batchDay = await todayPlan();
+    assert.equal(batchDay.completed, 1);
+    assert.equal(batchDay.contributions[0].batch, initialDay.contributions[0].batch);
+    assert.equal(batchDay.contributions[0].daily, 1);
+    assert.deepEqual(batchDay.tasks.map(t => t.item), [newBatchItem.id]);
+    const pendingBatch = (await queue(newBatchItem.id)).selected!;
+    assert.deepEqual(pendingBatch.questions.map(q => q.name), ['reply']);
+    assert.ok((await answer(pendingBatch, pendingBatch.questions[0].id, '是')).ok);
+    assert.deepEqual((await queue()).list, []);
+    assert.equal((await todayPlan()).completed, 2);
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const nextDay = dailyReviews(local, {}, [], tomorrow);
+    assert.equal(nextDay.completed, 0);
+    assert.equal(nextDay.limit, 2);
+    assert.notEqual(nextDay.date, initialDay.date);
+    assert.ok((await setDaily(10)).ok);
+    const dailyStats = (await (await call('template-stats')).json() as TemplateStats)[liveGate.id];
+    const secondDailyStats = structuredClone(dailyStats);
+    secondDailyStats.monitor!.validationProgress = { questions: [{ key: 'risk', name: 'risk', missing: 15, available: 0 }] };
+    dailyStats.monitor!.validationProgress = { questions: [
+      { key: 'risk', name: 'risk', missing: 1, available: 0 }, { key: 'reply', name: 'reply', missing: 2, available: 0 },
+    ] };
+    const many = dailyReviews(local, { first: dailyStats, second: secondDailyStats }, Array.from({ length: 15 }, (_, i) => ({
+      templateId: i < 2 ? 'first' : 'second', target: 1, item: 'task' + i, createdAt: new Date(i).toISOString(),
+      questions: (i < 2 ? ['risk', 'reply'] : ['risk']).map(key => ({ key, id: key + i })),
+    })), tomorrow);
+    assert.equal(many.tasks.length, 10);
+    assert.deepEqual(many.tasks.slice(0, 2).map(t => t.item), ['task1', 'task14']);
+    assert.deepEqual(many.forecast.map(q => q.added), [1, 1, 9]);
+    assert.deepEqual(await countsForGaps(), [['risk', 1, 1], ['reply', 2, 2]]);
+    const saveReply = () => call('workspaces/' + reminderBatch.id + '/reviews', checkReply);
+    assert.ok((await saveReply()).ok);
+    assert.ok((await saveReply()).ok);
+    assert.deepEqual(await countsForGaps(), [['risk', 1, 1], ['reply', 2, 2]]);
+    assert.ok((await recommend()).materials.some(m => m.source === 'batch'));
+    await addReviews('third fresh reply');
+    assert.deepEqual(await countsForGaps(), [['risk', 1, 1], ['reply', 2, 3]]);
+    local.saveSettings({ adapterMode: 'gemini' });
+    assert.ok((await accumulation())!.blocked?.includes('引擎'));
+    local.saveSettings({ adapterMode: 'mock' });
+    assert.equal((await accumulation())!.blocked, undefined);
+    assert.equal((await supplement(partialPlan)).status, 409);
+    assert.equal(local.listHoldouts().length, countSets);
+    const filled = await recommend();
+    assert.equal(filled.materials.length, 2);
+    assert.equal(filled.total, 7);
+    const activityBefore = (await todayPlan()).contributions;
+    assert.equal(activityBefore[0].batch, initialDay.contributions[0].batch + 1);
+    assert.equal(activityBefore[0].daily, 2);
+    assert.equal(activityBefore[0].samples, 0);
+    const supplementEvents = (await (await supplement(filled)).text()).trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(supplementEvents.length, 15);
+    assert.deepEqual(supplementEvents.at(-1), { validated: true });
+    assert.equal(local.listHoldouts().length, countSets + 1);
+    assert.equal(local.listHoldouts()[0].purpose, 'validation');
+    assert.equal(local.versionHead(liveGate.id), filled.target);
+    const acceptedReview = local.versionReview(liveGate.id, filled.target)!;
+    assert.deepEqual(acceptedReview.critical?.map(q => [q.samples, q.before, q.after]), [[3, 3, 3], [4, 0, 4]]);
+    assert.equal(acceptedReview.published, undefined);
+    assert.equal(await accumulation(), undefined);
+    assert.equal((await supplement(filled)).status, 409);
+    console.log('44. Counting actual review contributions in local 7- and 30-day windows...');
+    const activityAfter = (await todayPlan()).contributions;
+    assert.deepEqual(activityAfter.map(c => [c.days, c.samples, c.closed, c.passed, c.simulated]),
+      [[7, 3, 2, 1, 1], [30, 3, 2, 1, 1]]);
+    assert.equal((await gatePublish(filled.target)).status, 200);
+    assert.deepEqual((await todayPlan()).contributions, activityAfter);
+
+    const activityPath = dbPath + '.activity';
+    const activityDb = new WorkbenchDB(activityPath);
+    await activityDb.init();
+    const anchor = new Date(2025, 2, 14, 15);
+    const midnightAgo = (days: number) => new Date(2025, 2, 14 - days).getTime();
+    const reviewId = joint.results[0].ruleId;
+    const recordAt = (id: string, time: number) => activityDb.saveQuick({ ...joint, id,
+      reviews: { [reviewId]: '否' }, reviewedAt: { [reviewId]: new Date(time).toISOString() } });
+    recordAt('start7', midnightAgo(6));
+    recordAt('start7', midnightAgo(6) + 1);
+    recordAt('prior7', midnightAgo(6) - 1);
+    recordAt('start30', midnightAgo(29));
+    recordAt('prior30', midnightAgo(29) - 1);
+    recordAt('future', anchor.getTime() + 1);
+    activityDb.saveQuick({ ...joint, id: 'no-date', reviews: { [reviewId]: '否' }, reviewedAt: undefined });
+    activityDb.flush();
+    const reopened = new WorkbenchDB(activityPath);
+    await reopened.init();
+    assert.deepEqual(reopened.reviewContributions(anchor).map(c => [c.days, c.quick]), [[7, 1], [30, 3]]);
+    reopened.flush();
   } finally {
     server.close();
     local.flush();

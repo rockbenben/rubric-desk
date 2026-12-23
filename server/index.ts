@@ -2,6 +2,8 @@ import { conflicts, reservedMessage } from './engine/holdout.js';
 import { releaseIssue } from '../shared/release.js';
 import { resolveModelId } from './adapters/geminiDecision.js';
 import { backtestRouter } from './backtest.js';
+import { dailyReviews, type DailyCandidate } from './engine/dailyReviews.js';
+import { validationProgress } from './engine/supplement.js';
 import { templateStats } from './templateStats.js';
 import { desktopSession } from './desktop.js';
 import { quickRouter } from './quick.js';
@@ -608,9 +610,29 @@ export async function createApp(dbPath?: string) {
   });
 
   // --- Reusable Schemes ---
+  app.put('/api/daily-reviews', (req, res) => {
+    const limit = req.body?.limit;
+    if (!Number.isSafeInteger(limit) || limit < 1) return res.status(400).json({ error: '每日复核数量须为正整数。' });
+    db.saveDailyReviews({ ...db.dailyReviews(), limit });
+    res.json({ limit });
+  });
+
   app.get('/api/template-stats', (req, res) => {
     const id = typeof req.query.analysis === 'string' ? req.query.analysis : undefined;
-    res.set('Cache-Control', 'no-store').json(templateStats(db, id));
+    const stats = templateStats(db, id);
+    const candidates: DailyCandidate[] = [];
+    const daily = req.query.daily === '1';
+    for (const [templateId, { monitor }] of Object.entries(stats)) {
+      if (monitor && monitor.head > monitor.versions[0].number) {
+        monitor.validationProgress = validationProgress(db, templateId, monitor.head, daily ? ranked => {
+          for (const { id: item, rows, createdAt } of ranked) {
+            candidates.push({ templateId, target: monitor.head, item, createdAt,
+              questions: rows.map(({ row }) => ({ key: row.key, id: row.result.id })) });
+          }
+        } : undefined);
+      }
+    }
+    res.set('Cache-Control', 'no-store').json(daily ? { stats, daily: dailyReviews(db, stats, candidates) } : stats);
   });
 
   app.put('/api/schemes/:id/warning', (req, res) => {

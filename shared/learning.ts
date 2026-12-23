@@ -1,5 +1,5 @@
 import type { Rule } from './quick.js';
-import type { DecisionResult, ProcessingScheme, RuleExample } from './types.js';
+import type { ContentBlock, DecisionResult, ProcessingScheme, RuleExample } from './types.js';
 
 export function answers(rule: Rule): string[] {
   if (rule.questionType === 'noul') return ['是', '否'];
@@ -104,7 +104,48 @@ export interface DeclineAnalysis {
   recentErrors: number;
 }
 
+export interface ReviewContribution {
+  days: 7 | 30;
+  quick: number;
+  batch: number;
+  daily: number;
+  samples: number;
+  closed: number;
+  passed: number;
+  simulated: number;
+}
+
+export interface DailyReviews {
+  contributions: ReviewContribution[];
+  date: string;
+  limit: number;
+  completed: number;
+  tasks: Array<{ templateId: string; target: number; item: string; results: string[] }>;
+  forecast: Array<{ templateId: string; name: string; needed: number; added: number }>;
+}
+
+export interface PriorityReview {
+  target: number;
+  questions: ValidationProgress['questions'];
+  blocked?: string;
+  list: Array<{ id: string; source: 'quick' | 'batch'; preview: string; coverage: number }>;
+  selected?: {
+    id: string;
+    revision: string;
+    input: string | ContentBlock[];
+    questions: Array<{ id: string; name: string; instructions: string; needed: number;
+      predicted: string; options: Array<{ value: string; label: string }> }>;
+  };
+}
+
+export interface ValidationProgress {
+  priority?: { count: number; coverage: number };
+  questions: Array<{ key: string; name: string; missing: number; available: number }>;
+  blocked?: string;
+}
+
 export interface ReleaseMonitor {
+  validationProgress?: ValidationProgress;
   analysis?: DeclineAnalysis;
   decline: DeclineSettings & { warning: boolean; drop?: number };
   minSamples: number;

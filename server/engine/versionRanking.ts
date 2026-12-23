@@ -99,7 +99,7 @@ export function rankingPlan(db: WorkbenchDB, id: string, sets: HoldoutInfo[]) {
   return { plan, key, settings, groups, guards, validationGroups };
 }
 
-export function prepareRepair(db: WorkbenchDB, plan: RankingPlan, guards: Set<string>) {
+export function prepareRepair(db: WorkbenchDB, plan: RankingPlan, guards: Set<string>, evidence: string[] = []) {
   if (plan.blocked[plan.active]) return plan.blocked[plan.active];
   if (plan.validation.skipped.length) return '存在不兼容的验证集，请先检查「' + plan.validation.skipped.join('」「') + '」。';
   if (!plan.validation.size) return '请先在「独立测试集」中新建一套独立验证集。';
@@ -109,7 +109,11 @@ export function prepareRepair(db: WorkbenchDB, plan: RankingPlan, guards: Set<st
   const available = (row: HistoryRow) => {
     if (guards.has(row.result.itemId) || guards.has(row.result.id)) return false;
     const restored = restoreInput(db, row);
-    return restored && !inputFingerprints(restored.original, restored.input).fingerprints.some(f => guards.has(sha256(f)));
+    if (!restored) return false;
+    const keys = inputFingerprints(restored.original, restored.input).fingerprints.map(sha256);
+    if (keys.some(key => guards.has(key))) return false;
+    evidence.push(row.result.id, row.result.itemId, ...keys);
+    return true;
   };
   // Preserve the two original windows. Never replace excluded reviews with older ones.
   const monitor = templateStats(db, id, (source, current, previous) => {

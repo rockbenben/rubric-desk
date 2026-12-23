@@ -1,5 +1,21 @@
 import type { AdapterMode, ModelId, ProcessingScheme, QuestionMinimum } from './types.js';
 
+export interface SupplementPlan {
+  revision: string;
+  target: number;
+  base: number;
+  mode: AdapterMode;
+  model: ModelId;
+  gaps: Array<{ key: string; name: string; missing: number; added: number }>;
+  materials: Array<{ preview: string; source: 'quick' | 'batch'; questions: string[] }>;
+  size: number;
+  total: number;
+  attachments: number;
+  local: number;
+}
+
+export type SupplementEvent = { completed: number; version: number } | { validated: true } | { error: string };
+
 export interface TestCase {
   id: string;
   materialGroup?: string;

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { SupplementPanel } from './SupplementPanel';
 import { ReleaseScores } from './CriteriaReview';
 import { VersionRankingPanel } from './VersionRankingPanel';
 import { X } from 'lucide-react';
@@ -94,7 +95,8 @@ function Compare({ left, right }: { left: VersionDetail; right: VersionDetail })
   </>;
 }
 
-export function VersionHistory({ template, reload, close }: {
+export function VersionHistory({ template, reload, close, supplement }: {
+  supplement?: number;
   template: ProcessingScheme; reload: () => Promise<void>; close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -178,6 +180,12 @@ export function VersionHistory({ template, reload, close }: {
       </div>
       <ReleaseScores review={review}/>
       <p><b className={review.blocked ? 'loss' : 'gain'}>{review.blocked ?? '已达标，等待确认'}</b></p>
+      <SupplementPanel key={head} autoPreview={supplement === head} id={template.id} target={head} review={review} busy={pending} setBusy={setPending}
+        refresh={async () => {
+          display(await api.versions(template.id));
+          setRanking(false);
+          await reload();
+        }}/>
       <small>{review.mode === 'mock' ? '本地模拟成绩仅用于验证流程，不能证明真实模型效果。' : review.model + ' · '}
         确认前快速判断和批量处理继续使用 V{active}。</small>
     </section>}

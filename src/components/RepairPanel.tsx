@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { CriteriaChange, RankingPlan, VersionRanking } from '../../shared/backtest';
 import { api } from '../api';
 import type { QuestionMinimum, ReleaseReview } from '../../shared/types';
+import { SupplementPanel } from './SupplementPanel';
 import { CriteriaReview, OptimizationResult, ReleaseScores } from './CriteriaReview';
 
 export function RepairPanel({ id, available, busy, setBusy, reload }: {
@@ -69,7 +70,7 @@ export function RepairPanel({ id, available, busy, setBusy, reload }: {
     {available && <button className="btn btn-primary" disabled={busy} onClick={generate}>
       {plan ? '重新生成修复草稿' : '一键生成修复候选版'}
     </button>}
-    {plan && !result && available && <>
+    {plan && !result && !scores && available && <>
       <p>{plan.mode === 'mock' ? '本地模拟，仅用于验证流程' : '云端 · ' + plan.model} ·
         测试集「{plan.sets.map(s => s.name).join('」「')}」共 {size} 题</p>
       {plan.head > plan.active && <p>确认创建后，上一个未上线候选版 V{plan.head} 将不能再上线。</p>}
@@ -81,6 +82,15 @@ export function RepairPanel({ id, available, busy, setBusy, reload }: {
     {session && <button className="btn" onClick={() => session.abort()}>停止回测</button>}
     {error && <p className="below-limit" role="alert">{error}</p>}
     {scores && <ReleaseScores review={scores}/>}
+    {scores && plan && <SupplementPanel key={plan.head} id={id} target={plan.head + 1} review={scores} busy={busy}
+      setBusy={setBusy} refresh={async () => {
+        const review = (await api.versions(id)).find(v => v.number === plan.head + 1)?.review;
+        if (!review) throw new Error('请刷新版本历史。');
+        setScores(review);
+        setResult(undefined);
+        setMessage(review.blocked ?? '重新验收通过，请在版本历史确认上线。');
+        await reload();
+      }}/>}
     {result && <OptimizationResult ranking={result} size={size}/>}
   </div>;
 }

@@ -16,6 +16,7 @@ export interface HistoryRow {
   raw?: string;
   reviewedAt?: string;
   quick?: QuickRecord;
+  flagged?: boolean;
 }
 
 export function* historyRows(db: WorkbenchDB): Generator<HistoryRow> {
@@ -28,7 +29,7 @@ export function* historyRows(db: WorkbenchDB): Generator<HistoryRow> {
   }
   for (const workspace of db.linkedWorkspaces()) {
     const rules = new Map(db.listRules(workspace).map(rule => [rule.id, rule]));
-    const manual = db.listHumanReviews(workspace).filter(r => !r.automatic && r.status !== 'flagged');
+    const manual = db.listHumanReviews(workspace).filter(r => !r.automatic);
     const reviews = new Map(manual.map(r => [r.itemId + ':' + r.ruleId, r]));
     for (const result of db.listDecisionResults(workspace)) {
       const rule = rules.get(result.ruleId);
@@ -36,8 +37,8 @@ export function* historyRows(db: WorkbenchDB): Generator<HistoryRow> {
       const review = reviews.get(result.itemId + ':' + result.ruleId);
       yield { templateId: rule.templateSource.id, version: rule.templateSource.version, key: rule.templateSource.key, rule, result,
         mode: result.model.endsWith('(local-mock)') ? 'mock' : 'gemini',
-        reviewedAt: review?.updatedAt,
-        raw: review?.status === 'approved' ? result.verdictLabel : review?.overrideVerdict };
+        flagged: review?.status === 'flagged', reviewedAt: review?.updatedAt,
+        raw: review?.status === 'approved' ? result.verdictLabel : review?.status === 'overridden' ? review.overrideVerdict : undefined };
     }
   }
 }

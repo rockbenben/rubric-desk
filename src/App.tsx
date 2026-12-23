@@ -130,7 +130,8 @@ export default function App() {
         </button>
       </header>
       {startupError && <p role="alert" className="card">本地服务加载失败，请刷新重试。{startupError}</p>}
-      {settings && <Daily page={page} navigate={setPage} schemes={schemes} reload={reloadTemplates} settings={settings}/>}
+      {settings && <Daily page={page} navigate={setPage} schemes={schemes} reload={reloadTemplates} settings={settings}
+        refreshReviews={() => detail ? loadWorkspaceDetail(detail.workspace.id) : reloadTemplates()}/>}
       <div hidden={page !== 'batch'}>
         <div className="topbar-controls batch-controls">
           <select
