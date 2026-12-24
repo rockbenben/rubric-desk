@@ -216,7 +216,7 @@ export function VersionHistory({ template, reload, close, supplement }: {
     {pair && left !== right && <Compare left={pair[0]} right={pair[1]}/>}
     {pair && left === right && <>
       <h3>{pair[0].template.name} · V{left}</h3>
-      {pair[0].scores.map(s => <p key={group(s)}>{s.setName} · {s.mode === 'mock' ? '本地模拟' : '云端'} · {s.model} ·
+      {pair[0].scores.map(s => <p key={group(s)}>{s.setName} · {s.mode === 'mock' ? '本地模拟' : s.mode === 'local' ? '本地模型' : '云端'} · {s.model} ·
         {percentage(s.correct, s.size)}%（{s.correct}/{s.size}）</p>)}
       {pair[0].template.rules.map(r => <section className="snapshot" key={r.key}>
         <div>{criteria(r)}</div>

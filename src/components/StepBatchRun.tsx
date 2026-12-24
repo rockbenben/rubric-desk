@@ -13,6 +13,7 @@ interface LogEntry {
   level: 'info' | 'warn' | 'error';
   message: string;
   ts: string;
+  workspaceId?: string;
 }
 
 export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, onNext }) => {
@@ -26,7 +27,7 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
       try {
         const next = JSON.parse((ev as MessageEvent).data) as BatchRunProgress;
         setState(next);
-        if (next.status === 'idle') {
+        if (next.status === 'idle' && (!next.workspaceId || next.workspaceId === workspaceId)) {
           void onRefresh().catch((err) => setError(err instanceof Error ? err.message : String(err)));
         }
       } catch {
@@ -36,13 +37,14 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
     es.addEventListener('log', (ev) => {
       try {
         const entry = JSON.parse((ev as MessageEvent).data) as LogEntry;
+        if (entry.workspaceId && entry.workspaceId !== workspaceId) return;
         setLogs((prev) => [entry, ...prev].slice(0, 80));
       } catch {
         // ignore malformed event frames
       }
     });
     return () => es.close();
-  }, [onRefresh]);
+  }, [onRefresh, workspaceId]);
 
   const start = async (mode: BatchRunProgress['mode']) => {
     setError('');
@@ -65,8 +67,12 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
   const isRunning = state?.status === 'running';
   const isPaused = state?.status === 'paused';
   const isActive = isRunning || isPaused || state?.status === 'stopping';
-  const processed = (state?.done || 0) + (state?.skipped || 0) + (state?.failed || 0) + (state?.blocked || 0);
-  const pct = state && state.total > 0 ? Math.min(100, Math.round((processed / state.total) * 100)) : 0;
+  const isSameWorkspace = !state?.workspaceId || state.workspaceId === workspaceId;
+  const scopedState = isSameWorkspace ? state : null;
+  const otherWorkspaceActive = isActive && !isSameWorkspace;
+  const processed =
+    (scopedState?.done || 0) + (scopedState?.skipped || 0) + (scopedState?.failed || 0) + (scopedState?.blocked || 0);
+  const pct = scopedState && scopedState.total > 0 ? Math.min(100, Math.round((processed / scopedState.total) * 100)) : 0;
 
   const doneInDb = items.filter((i) => i.status === 'done').length;
   const failedInDb = items.filter((i) => i.status === 'failed' || i.status === 'blocked').length;
@@ -96,17 +102,17 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
           <button className="btn" disabled={isActive || items.length === 0} onClick={() => start('force')}>
             全部强制重跑
           </button>
-          {isRunning && (
+          {isRunning && isSameWorkspace && (
             <button className="btn" onClick={() => void runControl(() => api.pauseBatch())}>
               暂停
             </button>
           )}
-          {isPaused && (
+          {isPaused && isSameWorkspace && (
             <button className="btn btn-primary" onClick={() => void runControl(() => api.resumeBatch())}>
               继续恢复
             </button>
           )}
-          {isActive && (
+          {isActive && isSameWorkspace && (
             <button className="btn btn-danger" onClick={() => void runControl(() => api.stopBatch())}>
               停止
             </button>
@@ -121,12 +127,22 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
 
         <div className="space-between" style={{ marginBottom: 6 }}>
           <span style={{ fontSize: 13, fontWeight: 600 }}>
-            状态：{state?.status || 'idle'}
-            {state?.currentItemTitle ? ` · 当前处理：${state.currentItemTitle}` : ''}
-            {state?.quotaWait ? ` · 限流等待：${state.quotaWait}` : ''}
+            状态：{otherWorkspaceActive
+              ? '其他工作区运行中'
+              : scopedState?.status === 'running'
+                ? '运行中'
+                : scopedState?.status === 'paused'
+                  ? '已暂停'
+                  : scopedState?.status === 'stopping'
+                    ? '正在停止'
+                    : scopedState && scopedState.total > 0 && processed >= scopedState.total
+                      ? '已完成'
+                      : '空闲'}
+            {scopedState?.currentItemTitle ? ` · 当前处理：${scopedState.currentItemTitle}` : ''}
+            {scopedState?.quotaWait ? ` · 限流等待：${scopedState.quotaWait}` : ''}
           </span>
           <span className="muted">
-            本次进度：{processed} / {state?.total || items.length} ({pct}%)
+            本次进度：{processed} / {scopedState?.total || items.length} ({pct}%)
           </span>
         </div>
         <div className="progress-track" style={{ marginBottom: 14 }}>
@@ -143,7 +159,7 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
           <div className="item-card">
             <span className="muted">本次：完成 / 增量跳过 / 失败</span>
             <strong style={{ fontSize: 20 }}>
-              {state?.done || 0} / {state?.skipped || 0} / {(state?.failed || 0) + (state?.blocked || 0)}
+              {scopedState?.done || 0} / {scopedState?.skipped || 0} / {(scopedState?.failed || 0) + (scopedState?.blocked || 0)}
             </strong>
           </div>
           <div className="item-card">

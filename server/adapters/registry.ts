@@ -38,7 +38,7 @@ export function createAdapter(settings: AppSettings): DecisionModelAdapter {
   const custom = customAdapters.get(settings.adapterMode);
   if (custom) return custom(settings);
 
-  if (settings.adapterMode === 'gemini' && settings.geminiApiKey.trim()) {
+  if (settings.adapterMode === 'gemini') {
     return new GeminiDecisionAdapter(settings.geminiApiKey);
   }
   if (settings.adapterMode === 'local') {

@@ -2,8 +2,8 @@ import { answers, prediction, type PriorityReview, type ValidationProgress } fro
 import { sha256, type WorkbenchDB } from '../db.js';
 import { groupMaterials, type Pair, type PendingReview } from './backtestPlan.js';
 
-export function rankPending({ pairs, unreviewed, questions }: {
-  pairs: Pair[]; unreviewed: PendingReview[]; questions: ValidationProgress['questions'];
+export function rankPending({ pairs, unreviewed, questions, exposedPairIds }: {
+  pairs: Pair[]; unreviewed: PendingReview[]; questions: ValidationProgress['questions']; exposedPairIds?: Set<string>;
 }) {
   const needs = new Map(questions.map(q => [q.key, q.missing - q.available]));
   const pending = unreviewed.filter(p => (needs.get(p.row.key) ?? 0) > 0);
@@ -11,11 +11,15 @@ export function rankPending({ pairs, unreviewed, questions }: {
   // Use the same material identity as validation, but never merge answers from different records.
   const reviewed = pairs.map(p => ({ ...p, sample: { ...p.sample } }));
   groupMaterials([...reviewed, ...pending]);
+  const excludedGroups = exposedPairIds?.size
+    ? new Set(reviewed.filter(p => exposedPairIds.has(p.sample.id)).map(p => p.sample.materialGroup))
+    : new Set<string | undefined>();
   const done = new Set(reviewed.map(p => JSON.stringify([p.sample.materialGroup, p.rule.key])));
   const records = new Map<string, Map<string, PendingReview>>();
   for (const p of pending) {
     const { key, result, rule } = p.row;
-    if (done.has(JSON.stringify([p.sample.materialGroup, key])) ||
+    if (excludedGroups.has(p.sample.materialGroup) ||
+        done.has(JSON.stringify([p.sample.materialGroup, key])) ||
         !answers(rule).includes(prediction(rule, result))) continue;
     const record = records.get(result.itemId) ?? new Map<string, PendingReview>();
     record.set(key, p);

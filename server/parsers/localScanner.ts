@@ -22,7 +22,11 @@ export function scanLocalPath(
   targetPath: string,
   opts?: { maxFiles?: number; maxFileSizeMb?: number },
 ): LocalScanResult {
-  const resolved = path.resolve(targetPath.trim().replace(/^["']|["']$/g, ''));
+  const cleaned = targetPath.trim().replace(/^["']|["']$/g, '').trim();
+  if (!cleaned) {
+    throw new Error('请输入有效的本地文件或文件夹路径。');
+  }
+  const resolved = path.resolve(cleaned);
   if (!fs.existsSync(resolved)) {
     throw new Error(`本地路径不存在：${resolved}`);
   }
@@ -36,7 +40,13 @@ export function scanLocalPath(
   const stat = fs.statSync(resolved);
 
   const readSingleFile = (fullPath: string, relPath: string, kind: 'file' | 'folder_entry') => {
-    const fstat = fs.statSync(fullPath);
+    let fstat: fs.Stats;
+    try {
+      fstat = fs.statSync(fullPath);
+    } catch {
+      skippedCount += 1;
+      return;
+    }
     if (!fstat.isFile()) return;
     if (fstat.size > maxBytes) {
       skippedCount += 1;
@@ -48,33 +58,41 @@ export function scanLocalPath(
     const mimeType = MIME_MAP[ext] || (TEXT_EXTS.has(ext) ? 'text/plain' : 'application/octet-stream');
 
     if (TEXT_EXTS.has(ext)) {
-      const decoded = decodeTextBuffer(fs.readFileSync(fullPath));
-      if (!decoded.isText) {
+      try {
+        const decoded = decodeTextBuffer(fs.readFileSync(fullPath));
+        if (!decoded.isText) {
+          skippedCount += 1;
+          return;
+        }
+        files.push({
+          name,
+          relativePath: relPath,
+          mimeType,
+          content: decoded.text,
+          size: fstat.size,
+          kind,
+        });
+      } catch {
         skippedCount += 1;
-        return;
       }
-      files.push({
-        name,
-        relativePath: relPath,
-        mimeType,
-        content: decoded.text,
-        size: fstat.size,
-        kind,
-      });
       return;
     }
 
     if (BATCH_BINARY_EXTS.has(ext)) {
-      const buf = fs.readFileSync(fullPath);
-      files.push({
-        name,
-        relativePath: relPath,
-        mimeType,
-        content: '',
-        base64Data: buf.toString('base64'),
-        size: fstat.size,
-        kind,
-      });
+      try {
+        const buf = fs.readFileSync(fullPath);
+        files.push({
+          name,
+          relativePath: relPath,
+          mimeType,
+          content: '',
+          base64Data: buf.toString('base64'),
+          size: fstat.size,
+          kind,
+        });
+      } catch {
+        skippedCount += 1;
+      }
       return;
     }
 
@@ -91,7 +109,13 @@ export function scanLocalPath(
       truncated = true;
       return;
     }
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      skippedCount += 1;
+      return;
+    }
     for (const entry of entries) {
       if (files.length >= maxFiles) {
         truncated = true;

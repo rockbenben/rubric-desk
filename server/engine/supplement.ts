@@ -45,11 +45,13 @@ export function supplementPool(db: WorkbenchDB, id: string, includePending = fal
     (mode !== 'mock' && Date.parse(createdAt) <= lastRepair);
   const pool = new Map<string, Map<string, Pair>>();
   const excluded = new Set<string>();
+  const exposedPairIds = new Set<string>();
   for (const pair of pairs) {
     const { sample, rule } = pair;
     const group = sample.materialGroup ?? sample.id;
     if (exposed(pair.guards, sample.createdAt, sample.originalMode)) {
       excluded.add(group);
+      exposedPairIds.add(sample.id);
     }
     if (!questions.some(q => q.key === rule.key)) continue;
     const byKey = pool.get(group) ?? new Map<string, Pair>();
@@ -73,7 +75,7 @@ export function supplementPool(db: WorkbenchDB, id: string, includePending = fal
     }
   }
   const unreviewed = pending.rows.filter(p => !exposed(p.guards, p.row.result.createdAt, p.row.mode));
-  return { latest, review, settings, live, candidate, guards, groups, gaps, pool, questions, blocked, unreviewed, pairs };
+  return { latest, review, settings, live, candidate, guards, groups, gaps, pool, questions, blocked, unreviewed, pairs, exposedPairIds };
 }
 
 export function validationProgress(db: WorkbenchDB, id: string, head: number,

@@ -2691,6 +2691,357 @@ async function main() {
   ) as { app?: { windows?: Array<{ dragDropEnabled?: boolean }> } };
   assert.equal(tauriConf.app?.windows?.[0]?.dragDropEnabled, false);
 
+  console.log('47. Checking ship-check round 1 security, parser, export, adapter, and runner guards...');
+  {
+    const scDbPath = path.join(tmpDir, 'shipcheck-r1.sqlite');
+    const { app: scApp, db: scDb, runner: scRunner } = await createApp(scDbPath);
+    const scServer = scApp.listen(0, '127.0.0.1');
+    await once(scServer, 'listening');
+    const scPort = (scServer.address() as { port: number }).port;
+    const scBase = `http://127.0.0.1:${scPort}/api`;
+
+    try {
+      // 1) Cross-origin requests rejected with 403; loopback allowed
+      const evilOrigin = await fetch(`${scBase}/local/scan-path`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ path: tmpDir }),
+      });
+      assert.equal(evilOrigin.status, 403);
+      const crossSite = await fetch(`${scBase}/settings`, {
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+      });
+      assert.equal(crossSite.status, 403);
+      const localOrigin = await fetch(`${scBase}/health`, {
+        headers: { Origin: `http://127.0.0.1:${scPort}` },
+      });
+      assert.equal(localOrigin.status, 200);
+
+      // 2) Quote-only local path rejected instead of scanning cwd
+      assert.throws(() => scanLocalPath('""'), /有效/);
+      const badQuoteScan = await fetch(`${scBase}/local/scan-path`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: '""' }),
+      });
+      assert.equal(badQuoteScan.status, 400);
+
+      // 3) gemini mode with empty key must NOT fall back to mock
+      const testEmptyGemini = await fetch(`${scBase}/settings/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adapterMode: 'gemini', geminiApiKey: '' }),
+      });
+      assert.equal(testEmptyGemini.status, 400);
+
+      // 4) Trial -> incremental batch promotes trial items to done & is_trial = 0
+      const promoWs = scDb.createWorkspace('试运行晋升工作区');
+      const promoRaw = scDb.saveRawSource({
+        workspaceId: promoWs.id,
+        kind: 'paste',
+        name: 'promo.txt',
+        relativePath: 'promo.txt',
+        mimeType: 'text/plain',
+        byteSize: 40,
+        rawContent: '第一条反馈\n\n第二条反馈\n\n第三条反馈',
+      });
+      const promoItems = scDb.insertMaterialItems(
+        promoWs.id,
+        promoRaw.id,
+        previewParse([{ name: 'promo.txt', content: '第一条反馈\n\n第二条反馈\n\n第三条反馈', kind: 'paste' }], 'auto').items,
+      );
+      scDb.createRule(promoWs.id, {
+        key: 'urgent_check',
+        name: '是否紧急',
+        questionType: 'noul',
+        instructions: '判断是否紧急',
+        noulThreshold: 0.5,
+        examples: [{ id: 'ex_pii', polarity: 'positive', text: '联系手机 13812345678 邮箱 secret@example.com' }],
+        enabled: true,
+      });
+      await scRunner.runTrial(promoWs.id, undefined, 2);
+      assert.equal(scDb.getWorkspace(promoWs.id)?.doneCount, 0);
+      assert.equal(scRunner.startBatch(promoWs.id, 'incremental'), true);
+      await scRunner.waitForIdle();
+      assert.equal(scRunner.getSnapshot().skipped, 2);
+      assert.equal(scRunner.getSnapshot().done, 1);
+      assert.equal(scDb.getWorkspace(promoWs.id)?.doneCount, 3);
+      assert.ok(scDb.listDecisionResults(promoWs.id).every((r) => r.isTrial === false));
+      assert.equal(promoItems.length, 3);
+
+      // 5) PII redaction applies to legacy positive/negative examples in batch/trial
+      let capturedQuestionText = '';
+      scDb.updateWorkspace(promoWs.id, {
+        cloudConfig: { ...promoWs.cloudConfig, piiRedaction: { maskPhone: true, maskEmail: true, maskIdCard: true } },
+      });
+      await scRunner.evaluateSingleItem({
+        workspaceId: promoWs.id,
+        item: promoItems[0],
+        rules: scDb.listRules(promoWs.id, true),
+        cloudConfig: scDb.getWorkspace(promoWs.id)!.cloudConfig,
+        settings: scDb.getSettings(),
+        adapter: {
+          id: 'spy-adapter',
+          async evaluate(params) {
+            capturedQuestionText = Object.values(params.questions).map((q) => q.instructions).join('\n');
+            return {
+              answers: { urgent_check: { type: 'noul', noul: 0.9, confidence: 0.9 } },
+              inputTokens: 10,
+              outputTokens: 0,
+              model: 'spy',
+            };
+          },
+          async testConnection() {
+            return { ok: true, model: 'spy', latencyMs: 1, sampleNoul: 0.9, sampleConfidence: 0.9, inputTokens: 1, note: 'ok' };
+          },
+        },
+        force: true,
+        isTrial: true,
+      });
+      assert.ok(!capturedQuestionText.includes('13812345678'));
+      assert.ok(!capturedQuestionText.includes('secret@example.com'));
+
+      // 6) cloudConfig sanitization protects against non-numeric maxTextChars / non-array selectedFields
+      const badCfgResp = await fetch(`${scBase}/workspaces/${promoWs.id}/cloud-config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeTitle: true, includePrimaryText: true, selectedFields: 123, maxTextChars: 'abc' }),
+      });
+      assert.equal(badCfgResp.status, 200);
+      const previewAfterBadCfg = await fetch(`${scBase}/workspaces/${promoWs.id}/payload-preview`);
+      assert.equal(previewAfterBadCfg.status, 200);
+      const previewJson = (await previewAfterBadCfg.json()) as { preview: { payloadText: string } };
+      assert.ok(previewJson.preview.payloadText.includes('第一条反馈'));
+
+      // 7) Server-side localPath ingest works without uploading base64 files
+      const localIngestDir = path.join(tmpDir, 'local-ingest-check');
+      fs.mkdirSync(localIngestDir, { recursive: true });
+      fs.writeFileSync(path.join(localIngestDir, 'a.txt'), '本地直读内容A', 'utf8');
+      const localIngestWs = scDb.createWorkspace('本地直读入库');
+      const localIngestResp = await fetch(`${scBase}/workspaces/${localIngestWs.id}/ingest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ localPath: localIngestDir, splitMode: 'auto' }),
+      });
+      assert.equal(localIngestResp.status, 201);
+      assert.equal(scDb.listMaterialItems(localIngestWs.id).length, 1);
+
+      // 8) Single JSON object with primitive/empty array property preserves the object
+      const objWithTags = previewParse(
+        [{ name: 'ticket.json', content: JSON.stringify({ id: 'T-1', title: 'Double charge', tags: ['billing', 'urgent'] }), kind: 'file' }],
+        'auto',
+      );
+      assert.equal(objWithTags.totalItems, 1);
+      assert.equal(objWithTags.items[0].fields.title, 'Double charge');
+      const objWithEmptyTags = previewParse(
+        [{ name: 'ticket2.json', content: JSON.stringify({ id: 'T-2', title: 'Refund', tags: [] }), kind: 'file' }],
+        'auto',
+      );
+      assert.equal(objWithEmptyTags.totalItems, 1);
+      assert.equal(objWithEmptyTags.items[0].fields.title, 'Refund');
+
+      // 9) Manual splitMode works on PDF text & multi-file CSV
+      const pdfSplit = previewParse(
+        [{ name: 'doc.pdf', mimeType: 'application/pdf', content: '段落一内容\n\n段落二内容', base64Data: pdfBase64, kind: 'file' }],
+        'paragraph',
+      );
+      assert.equal(pdfSplit.totalItems, 2);
+      const multiCsvSplit = previewParse(
+        [
+          { name: 'a.csv', mimeType: 'text/csv', content: 'id,msg\n1,hello\n2,world', kind: 'file' },
+          { name: 'b.csv', mimeType: 'text/csv', content: 'id,msg\n3,foo', kind: 'file' },
+        ],
+        'table_row',
+      );
+      assert.equal(multiCsvSplit.totalItems, 3);
+
+      // 10) CSV formula neutralization & duplicate rule header deduplication
+      const csvOut = exportAsCsv({
+        items: [{
+          id: 'it1', workspaceId: promoWs.id, rawSourceId: 'r1', sourceKind: 'paste', sourcePath: 'p',
+          mimeType: 'text/plain', title: '=HYPERLINK("http://evil.example","x")', primaryText: '+12345',
+          fields: {}, attachments: [], contentHash: 'h', itemOrder: 1, status: 'done', lastError: '', createdAt: '',
+        }],
+        rules: [
+          { id: 'r1', workspaceId: promoWs.id, key: 'k1', name: '同名规则', questionType: 'noul', instructions: 'a', examples: [], enabled: true, version: 1, createdAt: '', updatedAt: '' },
+          { id: 'r2', workspaceId: promoWs.id, key: 'k2', name: '同名规则', questionType: 'noul', instructions: 'b', examples: [], enabled: true, version: 1, createdAt: '', updatedAt: '' },
+        ],
+        results: [],
+        reviews: [],
+      });
+      assert.ok(csvOut.includes("'=HYPERLINK("));
+      assert.ok(csvOut.includes("'+12345"));
+      assert.ok(csvOut.includes('同名规则 #2（最终结论）'));
+
+      // 11) LocalDecisionAdapter rejects null JSON and handles string numbers; ruleRefiner survives [null]
+      const mockLocalSrv = http.createServer((req, res) => {
+        if (req.url === '/null') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('null');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          model: 123,
+          answers: { is_damaged: { type: 'noul', noul: '0.85', confidence: '0.9' } },
+          usage: { total_input_tokens: 'not-a-number' },
+        }));
+      });
+      mockLocalSrv.listen(0, '127.0.0.1');
+      await once(mockLocalSrv, 'listening');
+      const localPort = (mockLocalSrv.address() as { port: number }).port;
+      try {
+        await assert.rejects(
+          () => new LocalDecisionAdapter({ endpoint: `http://127.0.0.1:${localPort}/null` }).evaluate({
+            model: 'local-decision',
+            input: 'hi',
+            questions: { q: { type: 'noul', instructions: 'test' } },
+          }),
+          /answers/,
+        );
+        const testRes = await new LocalDecisionAdapter({ endpoint: `http://127.0.0.1:${localPort}/ok` }).testConnection('local-decision');
+        assert.equal(testRes.ok, true);
+        assert.equal(testRes.sampleNoul, 0.85);
+        assert.equal(testRes.inputTokens, 0);
+      } finally {
+        mockLocalSrv.close();
+      }
+      assert.throws(() => parseProviderSettingsJson({ llmPresets: [null] }), /未在 JSON/);
+    } finally {
+      scDb.flush();
+      scServer.close();
+    }
+  }
+
+  console.log('48. Checking ship-check round 2 privacy opt-in, trial promotion, normalizeAnswer, and preview stripping...');
+  {
+    const r2DbPath = path.join(tmpDir, 'shipcheck-r2.sqlite');
+    const { app: r2App, db: r2Db, runner: r2Runner } = await createApp(r2DbPath);
+    const r2Server = r2App.listen(0, '127.0.0.1');
+    await once(r2Server, 'listening');
+    const r2Port = (r2Server.address() as { port: number }).port;
+    const r2Base = `http://127.0.0.1:${r2Port}/api`;
+
+    try {
+      // 1) Default cloudConfig does NOT send binary attachments unless explicitly opted in
+      const attWs = r2Db.createWorkspace('附件隐私默认');
+      assert.equal(attWs.cloudConfig.includeAttachments, false);
+      const attItem = {
+        ...items[0],
+        attachments: [{ kind: 'image' as const, name: 'photo.png', mimeType: 'image/png', size: 68, base64Data: tinyPngBase64 }],
+      };
+      const defaultBuilt = buildCloudPayload(attItem, { ...attWs.cloudConfig, includeAttachments: undefined });
+      assert.equal(defaultBuilt.sentAttachments.length, 0);
+      assert.equal(typeof defaultBuilt.input, 'string');
+      const optedInBuilt = buildCloudPayload(attItem, { ...attWs.cloudConfig, includeAttachments: true });
+      assert.equal(optedInBuilt.sentAttachments.length, 1);
+
+      // 2) Failed item -> trial succeeds -> incremental batch promotes status to 'done' and clears lastError
+      const raw2 = r2Db.saveRawSource({
+        workspaceId: attWs.id,
+        kind: 'paste',
+        name: 'f.txt',
+        relativePath: 'f.txt',
+        mimeType: 'text/plain',
+        byteSize: 12,
+        rawContent: '失败恢复测试',
+      });
+      const [failItem] = r2Db.insertMaterialItems(attWs.id, raw2.id, [
+        { sourceKind: 'paste', sourcePath: 'f.txt', mimeType: 'text/plain', title: 't1', primaryText: '失败恢复测试', fields: {}, attachments: [] },
+      ]);
+      r2Db.createRule(attWs.id, {
+        key: 'chk',
+        name: '检查',
+        questionType: 'noul',
+        instructions: '判断是否通过',
+        noulThreshold: 0.5,
+        examples: [],
+        enabled: true,
+      });
+      r2Db.updateItemStatus(failItem.id, 'failed', 'previous error');
+      await r2Runner.runTrial(attWs.id, [failItem.id], 1);
+      assert.equal(r2Runner.startBatch(attWs.id, 'incremental'), true);
+      await r2Runner.waitForIdle();
+      assert.equal(r2Db.getMaterialItem(failItem.id)?.status, 'done');
+      assert.equal(r2Db.getMaterialItem(failItem.id)?.lastError, '');
+      assert.equal(r2Runner.startBatch(attWs.id, 'force'), true);
+      await r2Runner.waitForIdle();
+      assert.ok(r2Runner.getSnapshot().usage.rpdUsed >= 1);
+
+      // 3) Missing answer from adapter throws error instead of silently marking done
+      await assert.rejects(
+        () => r2Runner.evaluateSingleItem({
+          workspaceId: attWs.id,
+          item: failItem,
+          rules: r2Db.listRules(attWs.id, true),
+          cloudConfig: r2Db.getWorkspace(attWs.id)!.cloudConfig,
+          settings: r2Db.getSettings(),
+          adapter: {
+            id: 'empty-ans',
+            async evaluate() {
+              return { answers: {}, inputTokens: 5, outputTokens: 0, model: 'empty' };
+            },
+            async testConnection() {
+              return { ok: true, model: 'empty', latencyMs: 1, sampleNoul: 0, sampleConfidence: 0, inputTokens: 0, note: 'ok' };
+            },
+          },
+          force: true,
+          isTrial: false,
+        }),
+        /缺少问题/,
+      );
+
+      // 4) normalizeAnswer handles stringified numeric fields cleanly
+      const [chkRule] = r2Db.listRules(attWs.id, true);
+      await r2Runner.evaluateSingleItem({
+        workspaceId: attWs.id,
+        item: failItem,
+        rules: [chkRule],
+        cloudConfig: r2Db.getWorkspace(attWs.id)!.cloudConfig,
+        settings: r2Db.getSettings(),
+        adapter: {
+          id: 'str-num',
+          async evaluate() {
+            return {
+              answers: { chk: { type: 'noul', noul: '0.82' as unknown as number, confidence: '0.91' as unknown as number } },
+              inputTokens: 5,
+              outputTokens: 0,
+              model: 'str-num',
+            };
+          },
+          async testConnection() {
+            return { ok: true, model: 'str-num', latencyMs: 1, sampleNoul: 0.82, sampleConfidence: 0.91, inputTokens: 5, note: 'ok' };
+          },
+        },
+        force: true,
+        isTrial: false,
+      });
+      const strRes = r2Db.listDecisionResults(attWs.id).find((r) => r.itemId === failItem.id);
+      assert.equal(strRes?.noulProb, 0.82);
+      assert.equal(strRes?.confidence, 0.91);
+
+      // 5) /api/local/scan-path strips base64Data from files and preview attachments
+      const imgDir = path.join(tmpDir, 'scan-strip-check');
+      fs.mkdirSync(imgDir, { recursive: true });
+      fs.writeFileSync(path.join(imgDir, 'pic.png'), Buffer.from(tinyPngBase64, 'base64'));
+      const scanResp = await fetch(`${r2Base}/local/scan-path`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: imgDir, splitMode: 'auto' }),
+      });
+      assert.equal(scanResp.status, 200);
+      const scanBody = (await scanResp.json()) as {
+        files: Array<{ base64Data?: string }>;
+        preview: { items: Array<{ attachments: Array<{ base64Data?: string }> }> };
+      };
+      assert.equal(scanBody.files[0].base64Data, undefined);
+      assert.equal(scanBody.preview.items[0].attachments[0].base64Data, undefined);
+    } finally {
+      r2Db.flush();
+      r2Server.close();
+    }
+  }
+
   db.flush();
   fs.rmSync(tmpDir, { recursive: true, force: true });
   console.log('ALL SYNTHETIC ACCEPTANCE CHECKS PASSED!');

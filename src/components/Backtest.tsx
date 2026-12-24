@@ -41,12 +41,13 @@ export function Backtest({ template, close }: { template: ProcessingScheme; clos
       if (!current) return;
       setPlan(next);
       setSelected(new Set(next.samples.filter(s => next.mode === 'mock' ||
-        (!s.attachments && s.originalMode === 'gemini')).map(s => s.id)));
+        (!s.attachments && s.originalMode === next.mode)).map(s => s.id)));
     }).catch(e => setError(String(e)));
     return () => { current = false; controller.current?.abort(); };
   }, [template.id]);
 
   const cloud = plan?.mode === 'gemini';
+  const localModel = plan?.mode === 'local';
   const chosen = plan?.samples.filter(s => selected.has(s.id)) ?? [];
   const files = chosen.reduce((n, s) => n + s.attachments, 0);
   const run = async () => {
@@ -81,7 +82,7 @@ export function Backtest({ template, close }: { template: ProcessingScheme; clos
     {error && <p role="alert">{error}</p>}
     {!plan && !error && <p>正在匹配已复核的历史记录…</p>}
     {plan && <>
-      <p>{cloud ? plan.model : '本地模拟'} · {plan.examples} 条个人示例 · {plan.samples.length} 道可用题</p>
+      <p>{cloud ? plan.model : localModel ? `本地模型 · ${plan.model}` : '本地模拟'} · {plan.examples} 条个人示例 · {plan.samples.length} 道可用题</p>
       <small>同一模型对同一材料分别判断两次，仅移除或保留当前问题的个人示例。只回测含个人示例的问题。人工答案仅供本机比对。</small>
       <p className="skip-info">已排除独立测试集材料 {plan.skipped.reserved ?? 0} 题、示例材料 {plan.skipped.used} 题、重复输入 {plan.skipped.duplicate} 题、
         标准或答案不匹配 {plan.skipped.incompatible} 题、无法还原 {plan.skipped.unavailable} 题。</p>
@@ -129,13 +130,13 @@ export function Backtest({ template, close }: { template: ProcessingScheme; clos
           })}
         </div>
         <div className="desk-line test-actions">
-          <small>{cloud ? '云端会收到选中材料和原始附件。' : '仅本机运行，不调用云端。'}</small>
+          <small>{cloud ? '云端会收到选中材料和原始附件。' : localModel ? '将发送至已配置的本地判断模型接口。' : '仅本机运行，不调用云端。'}</small>
           {running ? <button className="btn" onClick={() => controller.current?.abort()}>停止回测</button> :
             summary ? <button className="btn" onClick={() => {
               setPlan({ ...plan, last: summary.paired ? summary : plan.last });
               setSummary(undefined); setResults(new Map()); setChangesOnly(false);
             }}>重新选题</button> :
-              <button className="btn btn-primary" disabled={!selected.size} onClick={run}>{cloud ? '确认并回测' : '开始模拟回测'}</button>}
+              <button className="btn btn-primary" disabled={!selected.size} onClick={run}>{cloud ? '确认并回测' : localModel ? '开始本地模型回测' : '开始模拟回测'}</button>}
         </div>
       </>}
     </>}

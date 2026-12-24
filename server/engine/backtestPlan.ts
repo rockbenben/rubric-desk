@@ -45,8 +45,16 @@ export function restoreInput(db: WorkbenchDB, row: HistoryRow): { input: Input; 
   const { input } = buildCloudPayload(item, config);
   const adapter = adapterIdForMode(mode);
   const model = result.model.replace(/ \((local-mock|local)\)$/, '');
-  const signature = sha256(JSON.stringify([adapter, model, config, input]));
-  if (db.getEvaluatedRuleVersions(item.id, signature).get(result.ruleId) !== result.ruleVersion) return;
+  const savedLocalModel = (db.getSettings().localDecisionModel || '').trim();
+  const candidateModels =
+    mode === 'local'
+      ? Array.from(new Set([model, savedLocalModel, 'local-decision'].filter(Boolean)))
+      : [model];
+  const matched = candidateModels.some((m) => {
+    const signature = sha256(JSON.stringify([adapter, m, config, input]));
+    return db.getEvaluatedRuleVersions(item.id, signature).get(result.ruleId) === result.ruleVersion;
+  });
+  if (!matched) return;
   if (typeof input === 'string') return { input: redact(input), original: item.primaryText };
   for (const block of input) if (block.type === 'text') block.text = redact(block.text);
   return { input, original: item.primaryText };

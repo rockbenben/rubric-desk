@@ -52,13 +52,14 @@ export async function extractRichFile(file: RawInputFile): Promise<RawInputFile>
       return {
         ...file,
         content: `[Word 文档解析失败：${file.name} (${err instanceof Error ? err.message : String(err)})]`,
+        base64Data: undefined,
       };
     }
   }
 
   if (kind === 'excel') {
     try {
-      const workbook = XLSX.read(buffer, { type: 'buffer' });
+      const workbook = XLSX.read(buffer, { type: 'buffer', sheetRows: 10000 });
       const allRecords: Array<Record<string, string>> = [];
       const multiSheet = workbook.SheetNames.length > 1;
 
@@ -98,6 +99,7 @@ export async function extractRichFile(file: RawInputFile): Promise<RawInputFile>
       return {
         ...file,
         content: `[Excel 解析失败：${file.name} (${err instanceof Error ? err.message : String(err)})]`,
+        base64Data: undefined,
       };
     }
   }

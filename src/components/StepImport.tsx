@@ -4,6 +4,8 @@ import {
   API_BODY_LIMIT_BYTES,
   API_BODY_LIMIT_MB,
   formatByteSize,
+  IGNORED_SCAN_DIRS,
+  MAX_BATCH_FILES,
 } from '../../shared/inputLimits';
 import subtitleSample from '../../samples/bilingual-subtitle-qa.srt?raw';
 import candidateSample from '../../samples/candidate-screening.jsonl?raw';
@@ -79,6 +81,7 @@ export const StepImport: React.FC<Props> = ({
   const [dragging, setDragging] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [localPath, setLocalPath] = useState('');
+  const [scannedLocalPath, setScannedLocalPath] = useState('');
   const [scanNote, setScanNote] = useState('');
   const [dropNote, setDropNote] = useState('');
   const [skipNote, setSkipNote] = useState('');
@@ -102,18 +105,24 @@ export const StepImport: React.FC<Props> = ({
     return ++previewRequest.current;
   };
 
-  const runPreview = async (files: RawInputFile[], mode: SplitMode) => {
-    if (files !== stagedFiles) setScanNote('');
+  const runPreview = async (files: RawInputFile[], mode: SplitMode, existingRequest?: number) => {
+    if (files !== stagedFiles) {
+      setScanNote('');
+      setScannedLocalPath('');
+    }
     const payloadBytes = new TextEncoder().encode(JSON.stringify({ files, splitMode: mode })).length;
     if (payloadBytes > API_BODY_LIMIT_BYTES) {
-      setLoading(false);
-      setPreview(null);
-      setError(
-        `本次上传总大小超过 ${API_BODY_LIMIT_MB} MB 上限（当前 ${formatByteSize(payloadBytes)}）。请分批上传，或使用下方「本地目录 / 文件路径只读直读」。`,
-      );
+      if (existingRequest === undefined || existingRequest === previewRequest.current) {
+        setLoading(false);
+        setPreview(null);
+        setError(
+          `本次上传总大小超过 ${API_BODY_LIMIT_MB} MB 上限（当前 ${formatByteSize(payloadBytes)}）。请分批上传，或使用下方「本地目录 / 文件路径只读直读」。`,
+        );
+      }
       return;
     }
-    const request = beginPreview();
+    const request = existingRequest ?? beginPreview();
+    if (request !== previewRequest.current) return;
     try {
       const res = await api.previewParse(files, mode);
       if (request === previewRequest.current) setPreview(res);
@@ -124,9 +133,11 @@ export const StepImport: React.FC<Props> = ({
     }
   };
 
-  const applyReadOutcome = async (outcome: ReadFilesOutcome, autoSwitched = false) => {
+  const applyReadOutcome = async (outcome: ReadFilesOutcome, autoSwitched = false, request?: number) => {
+    if (request !== undefined && request !== previewRequest.current) return;
     const notice = formatSkippedNotice(outcome.skipped, outcome.truncated);
     setSkipNote(notice);
+    setScannedLocalPath('');
     if (outcome.files.length === 0) {
       setLoading(false);
       setDropNote('');
@@ -142,24 +153,27 @@ export const StepImport: React.FC<Props> = ({
     );
     setStagedFiles(outcome.files);
     setSplitMode('auto');
-    await runPreview(outcome.files, 'auto');
+    await runPreview(outcome.files, 'auto', request);
   };
 
   const handleCapturedDrop = async (captured: CapturedDrop, autoSwitched = false) => {
-    setError('');
     setScanNote('');
+    setScannedLocalPath('');
     setDropNote('');
-    setLoading(true);
+    const request = beginPreview();
     try {
       const outcome = await readCapturedDrop(captured);
+      if (request !== previewRequest.current) return;
       if (outcome.files.length > 0 || outcome.skipped.length > 0) {
-        await applyReadOutcome(outcome, autoSwitched);
+        await applyReadOutcome(outcome, autoSwitched, request);
       } else {
         setLoading(false);
       }
     } catch (err) {
-      setLoading(false);
-      setError(`读取拖入内容失败：${err instanceof Error ? err.message : String(err)}`);
+      if (request === previewRequest.current) {
+        setLoading(false);
+        setError(`读取拖入内容失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   };
 
@@ -187,22 +201,42 @@ export const StepImport: React.FC<Props> = ({
 
   const handleFilesSelected = async (selected: File[], isFolder: boolean) => {
     if (selected.length === 0) return;
-    setError('');
+    setScanNote('');
+    setScannedLocalPath('');
     setDropNote('');
-    setLoading(true);
+    const request = beginPreview();
     try {
       const files: RawInputFile[] = [];
       const skipped: SkippedFile[] = [];
+      let truncated = false;
       for (const f of selected) {
+        if (request !== previewRequest.current) return;
         const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+        if (isFolder) {
+          const segments = rel.split('/').filter(Boolean);
+          const dirs = segments.slice(1, -1);
+          const fileName = segments[segments.length - 1] || f.name;
+          if (
+            dirs.some((d) => IGNORED_SCAN_DIRS.has(d) || (d.startsWith('.') && d !== '.env.example')) ||
+            (fileName.startsWith('.') && fileName !== '.env.example')
+          ) {
+            continue;
+          }
+        }
+        if (files.length >= MAX_BATCH_FILES) {
+          truncated = true;
+          break;
+        }
         const out = await readBrowserFile(f, rel, isFolder ? 'folder_entry' : 'file');
         if ('file' in out) files.push(out.file);
         else skipped.push(out.skipped);
       }
-      await applyReadOutcome({ files, skipped });
+      await applyReadOutcome({ files, skipped, truncated }, false, request);
     } catch (err) {
-      setLoading(false);
-      setError(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
+      if (request === previewRequest.current) {
+        setLoading(false);
+        setError(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   };
 
@@ -236,7 +270,7 @@ export const StepImport: React.FC<Props> = ({
     await runPreview([file], 'auto');
   };
 
-  const handleScanLocalPath = async (pathOverride?: string) => {
+  const handleScanLocalPath = async (pathOverride?: string, mode: SplitMode = 'auto') => {
     const target = (pathOverride ?? localPath).trim();
     if (!target) return;
     setScanNote('');
@@ -244,10 +278,11 @@ export const StepImport: React.FC<Props> = ({
     setSkipNote('');
     const request = beginPreview();
     try {
-      const res = await api.scanLocalPath(target, 'auto');
+      const res = await api.scanLocalPath(target, mode);
       if (request !== previewRequest.current) return;
+      setScannedLocalPath(res.rootPath);
       setStagedFiles(res.files);
-      setSplitMode('auto');
+      setSplitMode(mode);
       setPreview(res.preview);
       setScanNote(
         `已只读读取本地路径：${res.rootPath}（共 ${res.files.length} 个文件${res.skippedCount > 0 ? `，跳过 ${res.skippedCount} 个不支持或过大文件` : ''}${res.truncated ? '，已达单次 200 文件上限' : ''}）`,
@@ -278,18 +313,21 @@ export const StepImport: React.FC<Props> = ({
 
   const handleSplitChange = async (nextMode: SplitMode) => {
     setSplitMode(nextMode);
-    if (stagedFiles.length > 0) {
+    if (scannedLocalPath) {
+      await handleScanLocalPath(scannedLocalPath, nextMode);
+    } else if (stagedFiles.length > 0) {
       await runPreview(stagedFiles, nextMode);
     }
   };
 
   const handleCommitIngest = async () => {
-    if (!preview || loading || ingesting || stagedFiles.length === 0) return;
+    if (!preview || loading || ingesting || (!scannedLocalPath && stagedFiles.length === 0)) return;
     setIngesting(true);
     setError('');
     try {
-      await api.ingest(workspaceId, stagedFiles, splitMode);
+      await api.ingest(workspaceId, scannedLocalPath ? [] : stagedFiles, splitMode, scannedLocalPath || undefined);
       setStagedFiles([]);
+      setScannedLocalPath('');
       setPreview(null);
       setPasteText('');
       setDropNote('');
@@ -571,9 +609,12 @@ export const StepImport: React.FC<Props> = ({
                       disabled={loadingRawId === rs.id}
                       onClick={async () => {
                         setLoadingRawId(rs.id);
+                        setError('');
                         try {
                           const full = await api.getRawSource(workspaceId, rs.id);
                           setViewingRaw(full);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : String(err));
                         } finally {
                           setLoadingRawId('');
                         }

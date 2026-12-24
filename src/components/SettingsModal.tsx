@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
   AppSettingsView,
@@ -437,11 +437,28 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
         ? '留空则复用上方 Gemini API Key'
         : '输入当前 Provider 的 API Key';
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving && !testing && !testingRefiner) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, saving, testing, testingRefiner]);
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" style={{ maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        style={{ maxHeight: '90vh', overflowY: 'auto' }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="space-between" style={{ marginBottom: 14 }}>
-          <h2 style={{ margin: 0, fontSize: 17 }}>模型与配额设置</h2>
+          <h2 id="settings-modal-title" style={{ margin: 0, fontSize: 17 }}>模型与配额设置</h2>
           <button className="btn btn-sm" onClick={onClose}>
             关闭
           </button>

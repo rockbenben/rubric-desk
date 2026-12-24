@@ -259,7 +259,12 @@ const jsonParser: MaterialParser = {
       if (Array.isArray(parsed)) {
         records = parsed;
       } else if (parsed && typeof parsed === 'object') {
-        const arrayProp = Object.values(parsed as Record<string, unknown>).find((v) => Array.isArray(v));
+        const arrayProp = Object.values(parsed as Record<string, unknown>).find(
+          (v) =>
+            Array.isArray(v) &&
+            v.length > 0 &&
+            v.every((item) => item !== null && typeof item === 'object' && !Array.isArray(item)),
+        );
         records = Array.isArray(arrayProp) ? arrayProp : [parsed];
       }
     } catch {
@@ -444,6 +449,10 @@ const folderCollectionParser: MaterialParser = {
               ? [{ kind: 'pdf', name: f.name, mimeType: mime, size: f.size ?? f.content.length, base64Data: f.base64Data }]
               : [],
         });
+      } else if (mode === 'table_row' && csvTsvParser.canHandle([f]) > 0) {
+        all.push(...csvTsvParser.parse([f], 'table_row'));
+      } else if (mode === 'json_record' && jsonParser.canHandle([f]) > 0) {
+        all.push(...jsonParser.parse([f], 'json_record'));
       } else {
         all.push(...splitTextByMode(f.content, mode, pathLabel, f.kind ?? 'folder_entry', mime));
       }
@@ -508,10 +517,14 @@ const multimodalSingleFileParser: MaterialParser = {
       recommendedSplitMode: 'whole_document',
     };
   },
-  parse(files) {
+  parse(files, splitMode) {
     const f = files[0];
     const mime = f.mimeType || 'application/octet-stream';
     const kind = mime.startsWith('image/') ? 'image' : 'pdf';
+    if (kind === 'pdf' && splitMode !== 'auto' && splitMode !== 'whole_document' && f.content.trim()) {
+      const splitItems = splitTextByMode(f.content, splitMode, f.relativePath || f.name, f.kind ?? 'file', mime);
+      if (splitItems.length > 0) return splitItems;
+    }
     return [{
       sourceKind: f.kind ?? 'file',
       sourcePath: f.relativePath || f.name,

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { DecisionResult, DecisionRule, HumanReview, MaterialItem, ProcessingScheme } from '../../shared/types';
 import { presets } from '../../shared/quick';
 import { answers, prediction, reviewedAnswer } from '../../shared/learning';
@@ -79,9 +79,9 @@ export const StepReviewExport: React.FC<Props> = ({
         }
       }
 
-      const breakdown = Array.from(counts.entries())
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 6);
+      const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+      const breakdown = sorted.slice(0, 6);
+      const allVerdicts = sorted.map(([label]) => label);
       const avgScore = scoreCount > 0 ? (scoreSum / scoreCount).toFixed(2) : null;
       return {
         rule,
@@ -89,6 +89,7 @@ export const StepReviewExport: React.FC<Props> = ({
         lowConfCount,
         avgScore,
         breakdown,
+        allVerdicts,
       };
     });
   }, [rules, results, reviewMap, lowConfidenceThreshold]);
@@ -109,11 +110,22 @@ export const StepReviewExport: React.FC<Props> = ({
     [items],
   );
 
+  const reviewedItemCount = useMemo(
+    () => items.filter((item) => rules.some((r) => reviewMap.has(`${item.id}:${r.id}`))).length,
+    [items, rules, reviewMap],
+  );
+
   const availableVerdictsForSelectedRule = useMemo(() => {
     if (!verdictFilterRuleId) return [];
     const stat = ruleStats.find((s) => s.rule.id === verdictFilterRuleId);
-    return stat ? stat.breakdown.map(([label]) => label) : [];
+    return stat ? stat.allVerdicts : [];
   }, [verdictFilterRuleId, ruleStats]);
+
+  useEffect(() => {
+    if (verdictFilterValue && !availableVerdictsForSelectedRule.includes(verdictFilterValue)) {
+      setVerdictFilterValue('');
+    }
+  }, [verdictFilterValue, availableVerdictsForSelectedRule]);
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -262,7 +274,9 @@ export const StepReviewExport: React.FC<Props> = ({
               <div key={st.rule.id} className="item-card">
                 <div className="space-between">
                   <strong style={{ fontSize: 13 }}>{st.rule.name}</strong>
-                  <span className="badge badge-blue">{st.rule.questionType}</span>
+                  <span className="badge badge-blue">
+                    {st.rule.questionType === 'noul' ? '是非' : st.rule.questionType === 'choice' ? '分类' : '评分'}
+                  </span>
                 </div>
                 <div className="muted" style={{ fontSize: 12 }}>
                   已评 {st.total} 条 · 低置信度 {st.lowConfCount} 条
@@ -384,7 +398,7 @@ export const StepReviewExport: React.FC<Props> = ({
             失败/安全拦截（{failedItemCount}）
           </button>
           <button className={`btn btn-sm ${filter === 'reviewed' ? 'btn-soft' : ''}`} onClick={() => setFilter('reviewed')}>
-            已人工复核（{reviews.length}）
+            已人工复核（{reviewedItemCount}）
           </button>
         </div>
 

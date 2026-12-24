@@ -87,6 +87,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
   const consumedDropId = useRef(0);
   const file = useRef<HTMLInputElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
+  const questionField = useRef<HTMLInputElement>(null);
   const templates = [...schemes, ...presets].sort((a, b) => Number(stars.includes(b.id)) - Number(stars.includes(a.id)));
   const choices = snapshot ? [snapshot, ...templates] : templates;
   const active = choices.find(t => t.id === selected);
@@ -213,7 +214,17 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
   const customTemplate = { ...blank, rules: [question(custom.trim().slice(0, 48), custom.trim())] };
   const canRun = !busy && Boolean(text.trim() || image) && Boolean(active || custom.trim());
   const run = async () => {
-    if (!canRun) return;
+    if (busy) return;
+    if (!canRun) {
+      if (!text.trim() && !image) {
+        setError('请先输入文字或添加图片。');
+        field.current?.focus();
+      } else {
+        setError('请先填写判断问题，或在下方选择一个模板。');
+        questionField.current?.focus();
+      }
+      return;
+    }
     const textBytes = new TextEncoder().encode(text).length;
     if (textBytes > QUICK_MAX_TEXT_BYTES) {
       setError(`文本内容超过 1 MB 上限（当前 ${formatByteSize(textBytes)}）。大段材料请使用批量处理。`);
@@ -354,7 +365,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
           setText(''); setImage(undefined); setRecord(undefined); setError('');
           requestAnimationFrame(() => field.current?.focus());
         }}><Plus size={16}/>新判断</button>
-        : <span className="privacy"><ShieldCheck size={16}/>{cloud ? '发送前脱敏，图片除外' : '本地模拟，仅供体验'}</span>}
+        : <span className="privacy"><ShieldCheck size={16}/>{cloud ? '发送前脱敏，图片除外' : settings.adapterMode === 'local' ? '本地判断模型 · 文本发送前脱敏' : '本地模拟，仅供体验'}</span>}
     </div>
     {pending && <div className="desk-line capture-pending" role="status">
       <span>收到{pending.image ? '截图' : '选中文字'}，要替换当前材料吗？</span>
@@ -436,7 +447,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
           <CircleHelp size={18}/>
           {active ? <details><summary>{active.name} · {active.rules.filter(r => r.enabled).length} 个问题</summary>
             {active.rules.filter(r => r.enabled).map((r,i) => <p key={i}>{r.instructions} {r.examples.map(ex => ex.text).join(' ')}</p>)}
-          </details> : <input aria-label="判断问题" value={custom} disabled={busy} onChange={e => setCustom(e.target.value)}
+          </details> : <input ref={questionField} aria-label="判断问题" value={custom} disabled={busy} onChange={e => setCustom(e.target.value)}
             placeholder="想判断什么？例如，这条消息需要今天回复吗？"/>}
           {active ? <button className="plain" aria-label="取消模板" onClick={() => setSelected('')}><X size={17}/></button>
             : <button className="plain" title="保存为模板" aria-label="保存为模板" onClick={() => setEditor({ value: customTemplate })}><BookmarkPlus size={18}/></button>}
@@ -446,7 +457,12 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
             <option value="">自定义是非判断</option>
             {choices.map(t => <option value={t.id} key={t.id}>{t.name}</option>)}
           </select>
-          <button disabled={!canRun} className="btn btn-primary run" onClick={run}><Zap size={17}/>{busy ? '判断中…' : cloud ? '发送并判断' : '开始判断'}<kbd>Ctrl ↵</kbd></button>
+          <button
+            disabled={!canRun}
+            title={!text.trim() && !image ? '请先输入待判断内容或添加图片' : !active && !custom.trim() ? '请先填写判断问题或选择一个模板' : undefined}
+            className="btn btn-primary run"
+            onClick={run}
+          ><Zap size={17}/>{busy ? '判断中…' : cloud ? '发送并判断' : '开始判断'}<kbd>Ctrl ↵</kbd></button>
         </div>
       </div>
     </section>}

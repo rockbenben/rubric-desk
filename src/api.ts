@@ -148,12 +148,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ path: localPath, splitMode }),
     }),
-  ingest: (workspaceId: string, files: RawInputFile[], splitMode: SplitMode) =>
+  ingest: (workspaceId: string, files: RawInputFile[], splitMode: SplitMode, localPath?: string) =>
     request<{ detectedStructure: string; structureLabel: string; insertedCount: number }>(
       `/api/workspaces/${workspaceId}/ingest`,
       {
         method: 'POST',
-        body: JSON.stringify({ files, splitMode }),
+        body: JSON.stringify(localPath ? { localPath, splitMode } : { files, splitMode }),
       },
     ),
 

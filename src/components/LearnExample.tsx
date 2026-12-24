@@ -22,7 +22,7 @@ export function LearnExample({ source, rule, sourceId, sourceItemId, material, e
   const { target, compatible } = exampleDestination(schemes, sourceId, source.id, rule, expected);
   const base = target ?? source;
   const index = base.rules.findIndex(compatible);
-  const conflict = !target && source.id && schemes.some(t => t.id === source.id) && index < 0;
+  const conflict = !target && Boolean(source.id) && index < 0;
   const existing = base.rules[index]?.examples.find(ex => ex.sourceId === sourceId);
   const [text, setText] = useState('');
   const [note, setNote] = useState('');

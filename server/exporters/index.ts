@@ -20,10 +20,11 @@ function uniqueRuleLabels(rules: DecisionRule[]): string[] {
 }
 
 function csvEscape(value: string): string {
-  if (/[",\r\n]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return value;
+  return safe;
 }
 
 export interface ExportBundle {
@@ -40,16 +41,18 @@ export function exportAsCsv(bundle: ExportBundle): string {
   const reviewMap = new Map<string, HumanReview>();
   for (const rev of reviews) reviewMap.set(`${rev.itemId}:${rev.ruleId}`, rev);
 
+  const ruleLabels = uniqueRuleLabels(rules);
   const headers = ['条目ID', '标题', '来源路径', '状态', '正文内容'];
-  for (const rule of rules) {
+  rules.forEach((_rule, idx) => {
+    const label = ruleLabels[idx];
     headers.push(
-      `${rule.name}（最终结论）`,
-      `${rule.name}（AI判定）`,
-      `${rule.name}（置信度）`,
-      `${rule.name}（人工复核状态）`,
-      `${rule.name}（人工备注）`,
+      `${label}（最终结论）`,
+      `${label}（AI判定）`,
+      `${label}（置信度）`,
+      `${label}（人工复核状态）`,
+      `${label}（人工备注）`,
     );
-  }
+  });
 
   const lines: string[] = [headers.map(csvEscape).join(',')];
   for (const item of items) {

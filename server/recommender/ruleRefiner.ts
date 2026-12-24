@@ -273,7 +273,8 @@ function buildRefinerPrompt(goal: string, samples: string[]): { system: string; 
   return { system, user };
 }
 
-function sanitizeDraftRules(rawRules: unknown[]): DraftRule[] {
+function sanitizeDraftRules(rawRules: unknown): DraftRule[] {
+  if (!Array.isArray(rawRules)) return [];
   const slug = Date.now().toString(36).slice(-4);
   const out: DraftRule[] = [];
 
@@ -289,6 +290,8 @@ function sanitizeDraftRules(rawRules: unknown[]): DraftRule[] {
 
     if (qt === 'noul') {
       const nc = (r.noulCriteria || {}) as Record<string, unknown>;
+      const rawThreshold = typeof r.noulThreshold === 'number' && Number.isFinite(r.noulThreshold) ? r.noulThreshold : 0.55;
+      const noulThreshold = rawThreshold >= 0 && rawThreshold <= 1 ? rawThreshold : 0.55;
       out.push({
         key: rawKey || `noul_${idx + 1}_${slug}`,
         name,
@@ -298,7 +301,7 @@ function sanitizeDraftRules(rawRules: unknown[]): DraftRule[] {
           true_description: String(nc.true_description || '明确符合该条件。'),
           false_description: String(nc.false_description || '不符合或未提及该条件。'),
         },
-        noulThreshold: typeof r.noulThreshold === 'number' ? r.noulThreshold : 0.55,
+        noulThreshold,
         examples: [],
         enabled: true,
       });
@@ -434,6 +437,7 @@ export async function refineRulesWithExternalLlm(params: {
             responseMimeType: 'application/json',
           },
         }),
+        signal: AbortSignal.timeout(60_000),
       });
       const rawText = await resp.text();
       let data: {
@@ -506,6 +510,7 @@ export async function refineRulesWithExternalLlm(params: {
         ...(includeTemperature ? { temperature: 0.2 } : {}),
         stream: false,
       }),
+      signal: AbortSignal.timeout(60_000),
     });
     const rawText = await resp.text();
     let data: {
@@ -614,7 +619,7 @@ export function parseProviderSettingsJson(raw: unknown): {
     const presetList = Array.isArray(obj.llmPresets)
       ? (obj.llmPresets as Array<{ name?: string; config?: Record<string, unknown> }>)
       : [];
-    if (presetList.length > 0 && presetList[0].config) {
+    if (presetList.length > 0 && presetList[0] && typeof presetList[0] === 'object' && presetList[0].config) {
       chosenMethod = 'llm';
       cfg = presetList[0].config;
     } else {

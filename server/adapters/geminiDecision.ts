@@ -239,6 +239,8 @@ export class GeminiDecisionAdapter implements DecisionModelAdapter {
     }
 
     const modelId = resolveModelId(params.model);
+    const timeoutSignal = AbortSignal.timeout(90_000);
+    const signal = params.signal ? AbortSignal.any([params.signal, timeoutSignal]) : timeoutSignal;
     const resp = await fetch(DECISIONS_API_ENDPOINT, {
       method: 'POST',
       headers: {
@@ -250,7 +252,7 @@ export class GeminiDecisionAdapter implements DecisionModelAdapter {
         input: params.input,
         questions: params.questions,
       }),
-      signal: params.signal,
+      signal,
     });
 
     const rawText = await resp.text();
@@ -281,9 +283,15 @@ export class GeminiDecisionAdapter implements DecisionModelAdapter {
       throw new Error(`Gemini Decisions API 返回了非 JSON 响应：${rawText.slice(0, 200)}`);
     }
 
-    const answers = data.answers ?? {};
-    const inputTokens = Number(data.usage?.total_input_tokens ?? data.usage?.prompt_token_count ?? 0);
-    const outputTokens = Number(data.usage?.total_output_tokens ?? 0);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('Gemini Decisions API 返回了无效的 JSON 结构。');
+    }
+    const answers =
+      data.answers && typeof data.answers === 'object' && !Array.isArray(data.answers) ? data.answers : {};
+    const rawIn = Number(data.usage?.total_input_tokens ?? data.usage?.prompt_token_count ?? 0);
+    const rawOut = Number(data.usage?.total_output_tokens ?? 0);
+    const inputTokens = Number.isFinite(rawIn) && rawIn >= 0 ? rawIn : 0;
+    const outputTokens = Number.isFinite(rawOut) && rawOut >= 0 ? rawOut : 0;
 
     return {
       answers,
@@ -304,14 +312,17 @@ export class GeminiDecisionAdapter implements DecisionModelAdapter {
           instructions: '这条反馈是否提到商品破损或质量问题？',
         },
       },
+      signal: AbortSignal.timeout(20_000),
     });
     const ans = res.answers.is_damaged;
+    const sampleNoulVal = Number(ans?.noul ?? 0);
+    const sampleConfVal = Number(ans?.confidence ?? 0);
     return {
       ok: true,
       model: res.model,
       latencyMs: Date.now() - t0,
-      sampleNoul: Number((ans?.noul ?? 0).toFixed(4)),
-      sampleConfidence: Number((ans?.confidence ?? 0).toFixed(4)),
+      sampleNoul: Number((Number.isFinite(sampleNoulVal) ? sampleNoulVal : 0).toFixed(4)),
+      sampleConfidence: Number((Number.isFinite(sampleConfVal) ? sampleConfVal : 0).toFixed(4)),
       inputTokens: res.inputTokens,
       note: 'Gemini Decisions API 连接正常。',
     };

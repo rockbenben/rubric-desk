@@ -51,6 +51,7 @@ export default function App() {
   const pageRef = useRef<Page>(page);
   const dragDepthRef = useRef(0);
   const dropSeqRef = useRef(0);
+  const workspaceReqRef = useRef(0);
 
   useEffect(() => {
     pageRef.current = page;
@@ -184,12 +185,14 @@ export default function App() {
   }, [handleFileDrop]);
 
   const loadWorkspaceDetail = useCallback(async (wsId: string) => {
+    const reqId = ++workspaceReqRef.current;
     const [d, rec, sch, wsList] = await Promise.all([
       api.getWorkspace(wsId),
       api.getRecommendations(wsId),
       api.listSchemes(),
       api.listWorkspaces(),
     ]);
+    if (reqId !== workspaceReqRef.current) return;
     setDetail(d);
     setRecommendations(rec.recommendations);
     setSchemes(sch.schemes);
@@ -357,6 +360,7 @@ export default function App() {
           <>
             {step === 'import' && (
               <StepImport
+                key={detail.workspace.id}
                 workspaceId={detail.workspace.id}
                 existingItems={detail.items}
                 rawSources={detail.rawSources}
@@ -370,6 +374,7 @@ export default function App() {
 
             {step === 'rules' && (
               <StepRules
+                key={detail.workspace.id}
                 workspaceId={detail.workspace.id}
                 rules={detail.rules}
                 recommendations={recommendations}
@@ -382,6 +387,7 @@ export default function App() {
 
             {step === 'trial' && (
               <StepTrialAndPrivacy
+                key={detail.workspace.id}
                 workspaceId={detail.workspace.id}
                 cloudConfig={detail.workspace.cloudConfig}
                 items={detail.items}
@@ -394,6 +400,7 @@ export default function App() {
 
             {step === 'batch' && (
               <StepBatchRun
+                key={detail.workspace.id}
                 workspaceId={detail.workspace.id}
                 items={detail.items}
                 onRefresh={refreshBatch}
@@ -403,6 +410,7 @@ export default function App() {
 
             {step === 'review' && (
               <StepReviewExport
+                key={detail.workspace.id}
                 schemes={schemes}
                 workspaceId={detail.workspace.id}
                 items={detail.items}

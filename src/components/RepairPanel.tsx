@@ -91,6 +91,6 @@ export function RepairPanel({ id, available, busy, setBusy, reload }: {
         setMessage(review.blocked ?? '重新验收通过，请在版本历史确认上线。');
         await reload();
       }}/>}
-    {result && <OptimizationResult ranking={result} size={size}/>}
+    {result && size > 0 && <OptimizationResult ranking={result} size={size}/>}
   </div>;
 }

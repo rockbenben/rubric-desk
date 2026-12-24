@@ -51,7 +51,23 @@ export async function createApp(dbPath?: string) {
     if (site && site !== 'same-origin') return res.sendStatus(403);
     next();
   });
-  app.use(cors());
+  const LOOPBACK_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+  app.use('/api', (req, res, next) => {
+    const site = req.get('sec-fetch-site');
+    const origin = req.get('origin');
+    if (site === 'cross-site' || (origin && !LOOPBACK_ORIGIN_RE.test(origin))) {
+      return res.sendStatus(403);
+    }
+    return next();
+  });
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || LOOPBACK_ORIGIN_RE.test(origin)) callback(null, true);
+        else callback(null, false);
+      },
+    }),
+  );
   app.use(express.json({ limit: `${API_BODY_LIMIT_MB}mb` }));
   app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (err && typeof err === 'object' && ('type' in err || 'status' in err)) {
@@ -365,6 +381,10 @@ export async function createApp(dbPath?: string) {
   });
 
   app.delete('/api/workspaces/:id', (req, res) => {
+    const snap = runner.getSnapshot();
+    if (snap.status !== 'idle' && snap.workspaceId === req.params.id) {
+      return res.status(409).json({ error: '该工作区正在执行批量任务，请先停止后再删除。' });
+    }
     const ok = db.deleteWorkspace(req.params.id);
     if (!ok) return res.status(404).json({ error: '工作区不存在' });
     if (db.listWorkspaces().length === 0) {
@@ -380,20 +400,53 @@ export async function createApp(dbPath?: string) {
   });
 
   app.patch('/api/workspaces/:id/cloud-config', (req, res) => {
+    const ws = db.getWorkspace(req.params.id);
+    if (!ws) return res.status(404).json({ error: '工作区不存在' });
+    const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<CloudFieldConfig>;
+    const rawMax = Number(raw.maxTextChars);
+    const nextConfig: CloudFieldConfig = {
+      includeTitle: typeof raw.includeTitle === 'boolean' ? raw.includeTitle : ws.cloudConfig.includeTitle,
+      includePrimaryText:
+        typeof raw.includePrimaryText === 'boolean' ? raw.includePrimaryText : ws.cloudConfig.includePrimaryText,
+      includeAttachments:
+        typeof raw.includeAttachments === 'boolean' ? raw.includeAttachments : ws.cloudConfig.includeAttachments,
+      selectedFields: Array.isArray(raw.selectedFields)
+        ? raw.selectedFields.filter((f): f is string => typeof f === 'string')
+        : ws.cloudConfig.selectedFields,
+      maxTextChars: Number.isFinite(rawMax)
+        ? Math.max(200, Math.min(20000, Math.floor(rawMax)))
+        : ws.cloudConfig.maxTextChars,
+      piiRedaction:
+        raw.piiRedaction && typeof raw.piiRedaction === 'object'
+          ? {
+              maskPhone: Boolean(raw.piiRedaction.maskPhone),
+              maskEmail: Boolean(raw.piiRedaction.maskEmail),
+              maskIdCard: Boolean(raw.piiRedaction.maskIdCard),
+            }
+          : ws.cloudConfig.piiRedaction,
+    };
     const updated = db.updateWorkspace(req.params.id, {
-      cloudConfig: req.body as CloudFieldConfig,
+      cloudConfig: nextConfig,
     });
     if (!updated) return res.status(404).json({ error: '工作区不存在' });
     return res.json(updated);
   });
 
   // --- Parse Preview & Immutable Ingest ---
+  const stripPreviewBinaries = (preview: ReturnType<typeof previewParse>) => ({
+    ...preview,
+    items: preview.items.map((item) => ({
+      ...item,
+      attachments: item.attachments.map(({ base64Data: _b64, ...rest }) => rest),
+    })),
+  });
+
   app.post('/api/parse/preview', async (req, res) => {
     try {
       const files = (req.body?.files || []) as RawInputFile[];
       const splitMode = (req.body?.splitMode as SplitMode) || 'auto';
       const processed = await preprocessRawFiles(files);
-      res.json(previewParse(processed, splitMode));
+      res.json(stripPreviewBinaries(previewParse(processed, splitMode)));
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -409,10 +462,10 @@ export async function createApp(dbPath?: string) {
         return res.status(400).json({ error: '该路径下未找到可支持的文本、Office、PDF 或图片文件。' });
       }
       const processed = await preprocessRawFiles(scanned.files);
-      const preview = previewParse(processed, splitMode);
+      const preview = stripPreviewBinaries(previewParse(processed, splitMode));
       return res.json({
         rootPath: scanned.rootPath,
-        files: processed,
+        files: processed.map(({ base64Data: _b64, ...rest }) => rest),
         skippedCount: scanned.skippedCount,
         truncated: scanned.truncated,
         preview,
@@ -426,47 +479,52 @@ export async function createApp(dbPath?: string) {
     const ws = db.getWorkspace(req.params.id);
     if (!ws) return res.status(404).json({ error: '工作区不存在' });
 
-    const rawFiles = (req.body?.files || []) as RawInputFile[];
-    const splitMode = (req.body?.splitMode as SplitMode) || 'auto';
-    const files = await preprocessRawFiles(rawFiles);
-    const preview = previewParse(files, splitMode);
-    if (preview.items.length === 0) {
-      return res.status(400).json({ error: '未能从输入中解析出有效材料条目。' });
+    try {
+      const localPath = typeof req.body?.localPath === 'string' ? req.body.localPath.trim() : '';
+      const rawFiles = localPath ? scanLocalPath(localPath).files : ((req.body?.files || []) as RawInputFile[]);
+      const splitMode = (req.body?.splitMode as SplitMode) || 'auto';
+      const files = await preprocessRawFiles(rawFiles);
+      const preview = previewParse(files, splitMode);
+      if (preview.items.length === 0) {
+        return res.status(400).json({ error: '未能从输入中解析出有效材料条目。' });
+      }
+
+      // Store raw original sources immutably first!
+      const rawRecords = files.map((f) =>
+        db.saveRawSource({
+          workspaceId: ws.id,
+          kind: f.kind ?? 'file',
+          name: f.name || '未命名输入',
+          relativePath: f.relativePath || f.name || 'pasted-content',
+          mimeType: f.mimeType || 'text/plain',
+          byteSize: f.size ?? Buffer.byteLength(f.content || '', 'utf8'),
+          rawContent: f.content || '',
+        }),
+      );
+
+      const primaryRawId = rawRecords[0]?.id || 'raw_unknown';
+      const createdItems = db.insertMaterialItems(ws.id, primaryRawId, preview.items);
+
+      const nextSelectedFields =
+        ws.cloudConfig.selectedFields.length > 0
+          ? ws.cloudConfig.selectedFields
+          : preview.detectedFields.slice(0, 6);
+
+      db.updateWorkspace(ws.id, {
+        detectedStructure: preview.detectedStructure,
+        cloudConfig: { ...ws.cloudConfig, selectedFields: nextSelectedFields },
+      });
+
+      return res.status(201).json({
+        detectedStructure: preview.detectedStructure,
+        structureLabel: preview.structureLabel,
+        rawSourceCount: rawRecords.length,
+        insertedCount: createdItems.length,
+        items: createdItems,
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
-
-    // Store raw original sources immutably first!
-    const rawRecords = files.map((f) =>
-      db.saveRawSource({
-        workspaceId: ws.id,
-        kind: f.kind ?? 'file',
-        name: f.name || '未命名输入',
-        relativePath: f.relativePath || f.name || 'pasted-content',
-        mimeType: f.mimeType || 'text/plain',
-        byteSize: f.size ?? Buffer.byteLength(f.content || '', 'utf8'),
-        rawContent: f.content || '',
-      }),
-    );
-
-    const primaryRawId = rawRecords[0]?.id || 'raw_unknown';
-    const createdItems = db.insertMaterialItems(ws.id, primaryRawId, preview.items);
-
-    const nextSelectedFields =
-      ws.cloudConfig.selectedFields.length > 0
-        ? ws.cloudConfig.selectedFields
-        : preview.detectedFields.slice(0, 6);
-
-    db.updateWorkspace(ws.id, {
-      detectedStructure: preview.detectedStructure,
-      cloudConfig: { ...ws.cloudConfig, selectedFields: nextSelectedFields },
-    });
-
-    return res.status(201).json({
-      detectedStructure: preview.detectedStructure,
-      structureLabel: preview.structureLabel,
-      rawSourceCount: rawRecords.length,
-      insertedCount: createdItems.length,
-      items: createdItems,
-    });
   });
 
   // --- Proactive Recommendations ---
@@ -1019,9 +1077,20 @@ const isDirectRun =
 
 if (isDirectRun) {
   const PORT = Number(process.env.PORT || 3052);
-  createApp().then(({ app }) => {
-    app.listen(PORT, '127.0.0.1', () => {
+  createApp().then(({ app, db }) => {
+    const server = app.listen(PORT, '127.0.0.1', () => {
       console.log(`DecisionDesk server listening on 127.0.0.1:${PORT}`);
     });
+    const shutdown = () => {
+      try {
+        db.flush();
+      } catch {
+        // ignore flush error during exit
+      }
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 1000).unref();
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
   });
 }

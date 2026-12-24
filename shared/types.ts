@@ -279,6 +279,7 @@ export interface UsageSnapshot {
 }
 
 export interface BatchRunProgress {
+  workspaceId?: string;
   status: 'idle' | 'running' | 'paused' | 'stopping';
   mode: 'incremental' | 'force' | 'retry_failed';
   total: number;

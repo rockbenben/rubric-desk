@@ -30,6 +30,7 @@ import type {
 export const DEFAULT_CLOUD_CONFIG: CloudFieldConfig = {
   includeTitle: true,
   includePrimaryText: true,
+  includeAttachments: false,
   selectedFields: [],
   maxTextChars: 3000,
 };
@@ -598,6 +599,7 @@ export class WorkbenchDB {
         id,
       ],
     );
+    this.saveSync();
     return this.getWorkspace(id);
   }
 
@@ -939,6 +941,23 @@ export class WorkbenchDB {
       map.set(r.rule_id, Number(r.rule_version));
     }
     return map;
+  }
+
+  promoteTrialResults(itemId: string, signature: string, rules: Array<{ id: string; version: number }>): void {
+    let changed = false;
+    for (const rule of rules) {
+      this.exec(
+        'UPDATE decision_results SET is_trial = 0 WHERE item_id = ? AND rule_id = ? AND rule_version = ? AND input_signature = ? AND is_trial = 1',
+        [itemId, rule.id, rule.version, signature],
+      );
+      if (this.db.getRowsModified() > 0) changed = true;
+    }
+    this.exec(
+      "UPDATE material_items SET status = 'done', last_error = '' WHERE id = ? AND status != 'done'",
+      [itemId],
+    );
+    if (this.db.getRowsModified() > 0) changed = true;
+    if (changed) this.saveSync();
   }
 
   saveDecisionResults(results: Array<Omit<DecisionResult, 'id' | 'createdAt'>>): void {

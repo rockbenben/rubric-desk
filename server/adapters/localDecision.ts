@@ -46,6 +46,8 @@ export class LocalDecisionAdapter implements DecisionModelAdapter {
     const apiKey = (this.opts.apiKey || '').trim();
     const modelId = (params.model || '').trim() || 'local-decision';
 
+    const timeoutSignal = AbortSignal.timeout(90_000);
+    const signal = params.signal ? AbortSignal.any([params.signal, timeoutSignal]) : timeoutSignal;
     const resp = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -57,7 +59,7 @@ export class LocalDecisionAdapter implements DecisionModelAdapter {
         input: params.input,
         questions: params.questions,
       }),
-      signal: params.signal,
+      signal,
     });
 
     const rawText = await resp.text();
@@ -84,15 +86,17 @@ export class LocalDecisionAdapter implements DecisionModelAdapter {
       throw new Error('本地判断模型接口未返回有效 JSON 响应。');
     }
 
-    if (!data.answers || typeof data.answers !== 'object') {
-      throw new Error('本地判断模型接口响应缺少 answers 字段。');
+    if (!data || typeof data !== 'object' || Array.isArray(data) || !data.answers || typeof data.answers !== 'object' || Array.isArray(data.answers)) {
+      throw new Error('本地判断模型接口响应缺少有效的 answers 对象。');
     }
 
-    const returnedModel = (data.model || modelId).trim();
+    const returnedModel = (typeof data.model === 'string' && data.model.trim() ? data.model : modelId).trim();
+    const rawIn = Number(data.usage?.total_input_tokens ?? data.usage?.prompt_token_count ?? 0);
+    const rawOut = Number(data.usage?.total_output_tokens ?? 0);
     return {
       answers: data.answers,
-      inputTokens: Number(data.usage?.total_input_tokens ?? data.usage?.prompt_token_count ?? 0),
-      outputTokens: Number(data.usage?.total_output_tokens ?? 0),
+      inputTokens: Number.isFinite(rawIn) && rawIn >= 0 ? rawIn : 0,
+      outputTokens: Number.isFinite(rawOut) && rawOut >= 0 ? rawOut : 0,
       model: returnedModel.endsWith('(local)') ? returnedModel : `${returnedModel} (local)`,
     };
   }
@@ -108,14 +112,17 @@ export class LocalDecisionAdapter implements DecisionModelAdapter {
           instructions: '这条反馈是否提到商品破损或质量问题？',
         },
       },
+      signal: AbortSignal.timeout(20_000),
     });
     const ans = res.answers.is_damaged;
+    const sampleNoulVal = Number(ans?.noul ?? 0);
+    const sampleConfVal = Number(ans?.confidence ?? 0);
     return {
       ok: true,
       model: res.model,
       latencyMs: Date.now() - t0,
-      sampleNoul: Number((ans?.noul ?? 0).toFixed(4)),
-      sampleConfidence: Number((ans?.confidence ?? 0).toFixed(4)),
+      sampleNoul: Number((Number.isFinite(sampleNoulVal) ? sampleNoulVal : 0).toFixed(4)),
+      sampleConfidence: Number((Number.isFinite(sampleConfVal) ? sampleConfVal : 0).toFixed(4)),
       inputTokens: res.inputTokens,
       note: '本地判断模型接口连接正常。',
     };

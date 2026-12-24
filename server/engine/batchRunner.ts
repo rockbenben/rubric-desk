@@ -18,7 +18,7 @@ import {
   SafetyBlockedError,
 } from '../adapters/geminiDecision.js';
 import { createAdapter, resolveDecisionModel } from '../adapters/registry.js';
-import { buildCloudPayload } from './payloadBuilder.js';
+import { applyLocalPiiRedaction, buildCloudPayload } from './payloadBuilder.js';
 import { compileQuestions, normalizeAnswer } from './questionBuilder.js';
 
 export type RunnerEventListener = (event: string, payload: unknown) => void;
@@ -33,16 +33,18 @@ export class BatchRunner {
   private pauseResolvers: Array<() => void> = [];
   private listeners = new Set<RunnerEventListener>();
   private activePromise: Promise<void> | null = null;
+  private batchAbortController: AbortController | null = null;
   private progress: BatchRunProgress;
 
   constructor(private readonly db: WorkbenchDB) {
     this.progress = this.makeInitialProgress('incremental');
   }
 
-  private makeInitialProgress(mode: BatchRunProgress['mode']): BatchRunProgress {
+  private makeInitialProgress(mode: BatchRunProgress['mode'], workspaceId?: string): BatchRunProgress {
     const settings = this.db.getSettings();
     const usage = this.db.getUsageTotals();
     return {
+      workspaceId,
       status: this.status,
       mode,
       total: 0,
@@ -87,7 +89,7 @@ export class BatchRunner {
   }
 
   private log(message: string, level: 'info' | 'warn' | 'error' = 'info'): void {
-    this.emit('log', { level, message, ts: new Date().toISOString() });
+    this.emit('log', { level, message, ts: new Date().toISOString(), workspaceId: this.progress.workspaceId });
   }
 
   getSnapshot(): BatchRunProgress {
@@ -130,6 +132,7 @@ export class BatchRunner {
     this.stopRequested = true;
     this.paused = false;
     this.status = 'stopping';
+    this.batchAbortController?.abort();
     const resolvers = this.pauseResolvers.splice(0);
     resolvers.forEach((r) => r());
     this.log('正在停止批量处理，等待当前进行中的单条请求结束...', 'warn');
@@ -174,10 +177,25 @@ export class BatchRunner {
       : rules.filter((r) => existingVersions.get(r.id) !== r.version);
 
     if (targetRules.length === 0) {
+      if (!isTrial) {
+        this.db.promoteTrialResults(
+          item.id,
+          inputSignature,
+          rules.map((r) => ({ id: r.id, version: r.version })),
+        );
+      }
       return { status: 'skipped', results: [], inputTokens: 0 };
     }
 
     const { questions, keyToRule } = compileQuestions(targetRules);
+    if (
+      cloudConfig.piiRedaction &&
+      (cloudConfig.piiRedaction.maskPhone || cloudConfig.piiRedaction.maskEmail || cloudConfig.piiRedaction.maskIdCard)
+    ) {
+      for (const q of Object.values(questions)) {
+        q.instructions = applyLocalPiiRedaction(q.instructions, cloudConfig.piiRedaction).text;
+      }
+    }
     const allKeys = Object.keys(questions);
     const collected: Array<Omit<DecisionResult, 'id' | 'createdAt'>> = [];
     let totalInputTokens = 0;
@@ -214,6 +232,8 @@ export class BatchRunner {
           input: cloudInput,
           questions: batchQuestions,
           rateLimiter,
+          isBatch: !isTrial,
+          signal: !isTrial ? this.batchAbortController?.signal : undefined,
         });
 
         if (rateLimiter) {
@@ -224,20 +244,21 @@ export class BatchRunner {
 
         for (const k of batchKeys) {
           const ans = callRes.answers[k];
-          if (ans) {
-            collected.push({
-              inputSignature,
-              ...normalizeAnswer({
-                workspaceId,
-                itemId: item.id,
-                rule: keyToRule[k],
-                answer: ans,
-                model: callRes.model,
-                inputTokens: callRes.inputTokens,
-                isTrial,
-              }),
-            });
+          if (!ans) {
+            throw new Error(`模型返回的结果缺少问题「${keyToRule[k]?.name || k}」的答案，请重试。`);
           }
+          collected.push({
+            inputSignature,
+            ...normalizeAnswer({
+              workspaceId,
+              itemId: item.id,
+              rule: keyToRule[k],
+              answer: ans,
+              model: callRes.model,
+              inputTokens: callRes.inputTokens,
+              isTrial,
+            }),
+          });
         }
       } catch (err) {
         if (rateLimiter) rateLimiter.releaseOnError(reservation, false);
@@ -248,6 +269,11 @@ export class BatchRunner {
 
     this.db.saveDecisionResults(collected);
     if (!isTrial) {
+      this.db.promoteTrialResults(
+        item.id,
+        inputSignature,
+        rules.map((r) => ({ id: r.id, version: r.version })),
+      );
       this.db.updateItemStatus(item.id, 'done', '');
     }
     return { status: 'done', results: collected, inputTokens: totalInputTokens };
@@ -260,22 +286,30 @@ export class BatchRunner {
     questions: ReturnType<typeof compileQuestions>['questions'];
     rateLimiter?: QuotaRateLimiter;
     maxAttempts?: number;
+    isBatch?: boolean;
+    signal?: AbortSignal;
   }) {
     const maxAttempts = params.maxAttempts ?? 4;
     const rateDelays = [10, 20, 40, 60];
     let serverDelay = 2;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      await this.waitIfPaused();
-      if (this.stopRequested) throw new Error('CANCELLED');
+      if (params.isBatch) {
+        await this.waitIfPaused();
+        if (this.stopRequested || params.signal?.aborted) throw new Error('CANCELLED');
+      }
 
       try {
         return await params.adapter.evaluate({
           model: params.model,
           input: params.input,
           questions: params.questions,
+          signal: params.signal,
         });
       } catch (err) {
+        if (params.isBatch && (this.stopRequested || params.signal?.aborted)) {
+          throw new Error('CANCELLED');
+        }
         if (err instanceof SafetyBlockedError || err instanceof DailyQuotaReachedError) {
           throw err;
         }
@@ -299,8 +333,12 @@ export class BatchRunner {
             serverDelay *= 2;
             this.log(`网络或服务端临时波动，第 ${attempt}/${maxAttempts} 次重试前等待 ${waitSec}s...`, 'warn');
           }
-          const ok = await this.interruptibleSleep(waitSec);
-          if (!ok) throw new Error('CANCELLED');
+          if (params.isBatch) {
+            const ok = await this.interruptibleSleep(waitSec);
+            if (!ok) throw new Error('CANCELLED');
+          } else {
+            await new Promise((r) => setTimeout(r, waitSec * 1000));
+          }
           continue;
         }
         throw err;
@@ -355,16 +393,18 @@ export class BatchRunner {
   }
 
   startBatch(workspaceId: string, mode: BatchRunProgress['mode'] = 'incremental'): boolean {
-    if (this.status === 'running' || this.status === 'paused') return false;
+    if (this.status !== 'idle') return false;
     this.mode = mode;
     this.paused = false;
     this.stopRequested = false;
     this.status = 'running';
-    this.progress = this.makeInitialProgress(mode);
+    this.batchAbortController = new AbortController();
+    this.progress = this.makeInitialProgress(mode, workspaceId);
     this.activePromise = this.executeBatch(workspaceId, mode).finally(() => {
       this.status = 'idle';
       this.paused = false;
       this.stopRequested = false;
+      this.batchAbortController = null;
       this.progress.currentItemTitle = '';
       this.progress.quotaWait = '';
       this.emitState();
@@ -475,6 +515,7 @@ export class BatchRunner {
               : {
                   ...this.progress.usage,
                   ...totals,
+                  rpdUsed: totals.todayRequests,
                   rpmLimit: settings.rpm,
                   tpmLimit: settings.tpm,
                   rpdLimit: settings.rpd,

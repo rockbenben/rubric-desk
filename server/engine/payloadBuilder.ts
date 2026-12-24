@@ -90,7 +90,7 @@ export function buildCloudPayload(
   }
 
   const allFieldKeys = Object.keys(item.fields || {});
-  const selectedSet = new Set(config.selectedFields || []);
+  const selectedSet = new Set(Array.isArray(config.selectedFields) ? config.selectedFields : []);
 
   for (const key of allFieldKeys) {
     const val = (item.fields[key] || '').trim();
@@ -104,7 +104,8 @@ export function buildCloudPayload(
   }
 
   if (config.includePrimaryText && item.primaryText.trim()) {
-    const maxChars = Math.max(200, Math.min(20000, config.maxTextChars || 3000));
+    const rawMax = Number(config.maxTextChars);
+    const maxChars = Math.max(200, Math.min(20000, Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 3000));
     lines.push(`正文内容：\n${item.primaryText.trim().slice(0, maxChars)}`);
     sentFieldNames.push('正文内容 (primaryText)');
   } else {
@@ -119,7 +120,7 @@ export function buildCloudPayload(
   const attachments = item.attachments || [];
 
   if (attachments.length > 0) {
-    if (config.includeAttachments !== false) {
+    if (config.includeAttachments === true) {
       for (const att of attachments) {
         if (att.base64Data && (att.kind === 'image' || att.kind === 'pdf')) {
           blocks.push({

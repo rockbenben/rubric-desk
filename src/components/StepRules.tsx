@@ -62,7 +62,7 @@ export const StepRules: React.FC<Props> = ({
   const importInputRef = useRef<HTMLInputElement>(null);
 
   const handleSynthesizeGoal = async () => {
-    if (!goalText.trim()) return;
+    if (busy || !goalText.trim()) return;
     setBusy(true);
     setMsg('');
     setErrMsg('');
@@ -325,11 +325,12 @@ export const StepRules: React.FC<Props> = ({
           <input
             className="input"
             style={{ flex: 1 }}
+            disabled={busy}
             placeholder="例如：帮我筛出需要紧急处理的投诉，按问题类型分类，再给紧急程度打分"
             value={goalText}
             onChange={(e) => setGoalText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && goalText.trim()) handleSynthesizeGoal();
+              if (e.key === 'Enter' && !busy && goalText.trim()) void handleSynthesizeGoal();
             }}
           />
           <button
@@ -579,7 +580,9 @@ export const StepRules: React.FC<Props> = ({
                       <div className="space-between">
                         <div className="row">
                           <strong style={{ fontSize: 14 }}>{r.name}</strong>
-                          <span className="badge badge-blue">{r.questionType}</span>
+                          <span className="badge badge-blue">
+                            {r.questionType === 'noul' ? '是非' : r.questionType === 'choice' ? '分类' : '评分'}
+                          </span>
                           <span className="badge">v{r.version}</span>
                         </div>
                         <div className="row">
@@ -591,9 +594,19 @@ export const StepRules: React.FC<Props> = ({
                           </button>
                           <button
                             className="btn btn-danger btn-sm"
+                            disabled={busy}
                             onClick={async () => {
-                              await api.deleteRule(r.id);
-                              await onChanged();
+                              setBusy(true);
+                              setMsg('');
+                              setErrMsg('');
+                              try {
+                                await api.deleteRule(r.id);
+                                await onChanged();
+                              } catch (err) {
+                                setErrMsg(err instanceof Error ? err.message : String(err));
+                              } finally {
+                                setBusy(false);
+                              }
                             }}
                           >
                             删除
@@ -725,10 +738,20 @@ export const StepRules: React.FC<Props> = ({
                     </div>
                     <button
                       className="btn btn-soft btn-sm"
+                      disabled={busy}
                       onClick={async () => {
-                        await api.applyScheme(workspaceId, { ...s, replaceExisting: false });
-                        await onChanged();
-                        setMsg(`已加载方案「${s.name}」`);
+                        setBusy(true);
+                        setMsg('');
+                        setErrMsg('');
+                        try {
+                          await api.applyScheme(workspaceId, { ...s, replaceExisting: false });
+                          await onChanged();
+                          setMsg(`已加载方案「${s.name}」`);
+                        } catch (err) {
+                          setErrMsg(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setBusy(false);
+                        }
                       }}
                     >
                       套用

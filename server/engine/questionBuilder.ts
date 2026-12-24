@@ -115,10 +115,15 @@ export function normalizeAnswer(params: {
   isTrial: boolean;
 }): Omit<DecisionResult, 'id' | 'createdAt'> {
   const { workspaceId, itemId, rule, answer, model, inputTokens, isTrial } = params;
-  const confidence = Number((answer.confidence ?? 0).toFixed(4));
+  const finiteNum = (v: unknown, fallback = 0) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const confidence = Number(clamp01(finiteNum(answer.confidence, 0)).toFixed(4));
 
   if (rule.questionType === 'noul') {
-    const prob = Number((answer.noul ?? 0).toFixed(4));
+    const prob = Number(clamp01(finiteNum(answer.noul, 0)).toFixed(4));
     const threshold = rule.noulThreshold ?? 0.5;
     const verdictLabel = prob >= threshold ? `是 (${Math.round(prob * 100)}%)` : `否 (${Math.round(prob * 100)}%)`;
     return {
@@ -154,7 +159,7 @@ export function normalizeAnswer(params: {
     };
   }
 
-  const scoreValue = Number((answer.score ?? 0).toFixed(3));
+  const scoreValue = Number(finiteNum(answer.score, 0).toFixed(3));
   const maxIndex = Math.max(1, (rule.scoreCriteria?.length || 4) - 1);
   const normalizedScore = Number(Math.max(0, Math.min(1, scoreValue / maxIndex)).toFixed(4));
   let topLevelText = '';
