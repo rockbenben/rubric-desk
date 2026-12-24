@@ -1,25 +1,33 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { MaterialItem, ParsePreviewResult, RawInputFile, RawSourceRecord, SplitMode } from '../../shared/types';
 import {
   API_BODY_LIMIT_BYTES,
   API_BODY_LIMIT_MB,
-  BATCH_MAX_FILE_BYTES,
-  decodeTextBuffer,
   formatByteSize,
-  isKnownBinaryFile,
-  isKnownTextFile,
-  resolveBatchMediaKind,
-  resolveEffectiveMimeType,
 } from '../../shared/inputLimits';
 import subtitleSample from '../../samples/bilingual-subtitle-qa.srt?raw';
 import candidateSample from '../../samples/candidate-screening.jsonl?raw';
 import ticketSample from '../../samples/product-tickets.csv?raw';
 import { api } from '../api';
+import {
+  captureDataTransfer,
+  formatSkippedNotice,
+  hasDraggedFiles,
+  readBrowserFile,
+  readCapturedDrop,
+  type CapturedDrop,
+  type PendingBatchDrop,
+  type ReadFilesOutcome,
+  type SkippedFile,
+} from '../fileDrop';
 
 interface Props {
   workspaceId: string;
   existingItems: MaterialItem[];
   rawSources: Array<Omit<RawSourceRecord, 'rawContent'> & { preview: string }>;
+  pendingDrop?: PendingBatchDrop | null;
+  onConsumeDrop?: (id: number) => void;
+  onDropNative?: (event: DragEvent) => void;
   onIngested: () => Promise<void>;
   onNext: () => void;
 }
@@ -56,175 +64,23 @@ const samples = [
   { label: '需求与工单 (CSV)', name: 'product-tickets.csv', text: ticketSample },
 ];
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const str = String(reader.result || '');
-      const idx = str.indexOf(',');
-      resolve(idx >= 0 ? str.slice(idx + 1) : str);
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}
-
-interface SkippedFile {
-  name: string;
-  reason: string;
-}
-
-interface ReadFilesOutcome {
-  files: RawInputFile[];
-  skipped: SkippedFile[];
-}
-
-async function readBrowserFile(
-  file: File,
-  relPath: string,
-  kind: 'file' | 'folder_entry',
-): Promise<{ file: RawInputFile } | { skipped: SkippedFile }> {
-  if (file.size > BATCH_MAX_FILE_BYTES) {
-    return {
-      skipped: {
-        name: file.name,
-        reason: `超过 20 MB 单文件上限（当前 ${formatByteSize(file.size)}）`,
-      },
-    };
-  }
-
-  try {
-    const mediaKind = resolveBatchMediaKind(file.name, file.type);
-    if (mediaKind) {
-      const base64Data = await fileToBase64(file);
-      const mimeType = resolveEffectiveMimeType(file.name, file.type, false);
-      const label = mediaKind === 'image' ? '图片' : mediaKind === 'pdf' ? 'PDF文档' : '文档';
-      return {
-        file: {
-          name: file.name,
-          relativePath: relPath || file.name,
-          mimeType,
-          content: `[${label}：${file.name}，大小 ${formatByteSize(file.size)}]`,
-          base64Data,
-          size: file.size,
-          kind,
-        },
-      };
-    }
-
-    const knownText = isKnownTextFile(file.name, file.type);
-    if (knownText || !isKnownBinaryFile(file.name, file.type)) {
-      if (!knownText && file.size > 8192) {
-        const sample = new Uint8Array(await file.slice(0, 8192).arrayBuffer());
-        if (!decodeTextBuffer(sample, { partial: true }).isText) {
-          return {
-            skipped: {
-              name: file.name,
-              reason: '不支持的二进制格式',
-            },
-          };
-        }
-      }
-      const decoded = decodeTextBuffer(new Uint8Array(await file.arrayBuffer()));
-      if (decoded.isText) {
-        return {
-          file: {
-            name: file.name,
-            relativePath: relPath || file.name,
-            mimeType: resolveEffectiveMimeType(file.name, file.type, true),
-            content: decoded.text,
-            size: file.size,
-            kind,
-          },
-        };
-      }
-    }
-
-    return {
-      skipped: {
-        name: file.name,
-        reason: '不支持的文件格式',
-      },
-    };
-  } catch {
-    return {
-      skipped: {
-        name: file.name,
-        reason: '文件无法读取（可能被占用或无权限）',
-      },
-    };
-  }
-}
-
-function formatSkippedNotice(skipped: SkippedFile[]): string {
-  if (skipped.length === 0) return '';
-  const sample = skipped
-    .slice(0, 5)
-    .map((s) => `${s.name}（${s.reason}）`)
-    .join('、');
-  const more = skipped.length > 5 ? ` 等 ${skipped.length} 个文件` : '';
-  return `已跳过 ${skipped.length} 个文件：${sample}${more}`;
-}
-
-async function readDroppedEntries(dataTransfer: DataTransfer): Promise<ReadFilesOutcome> {
-  const files: RawInputFile[] = [];
-  const skipped: SkippedFile[] = [];
-
-  const pushFile = async (file: File, relPath: string, kind: 'file' | 'folder_entry') => {
-    const out = await readBrowserFile(file, relPath, kind);
-    if ('file' in out) files.push(out.file);
-    else skipped.push(out.skipped);
-  };
-
-  const traverseEntry = async (entry: FileSystemEntry, prefix = ''): Promise<void> => {
-    if (entry.isFile) {
-      const fileEntry = entry as FileSystemFileEntry;
-      const file = await new Promise<File>((resolve, reject) => fileEntry.file(resolve, reject));
-      await pushFile(file, prefix ? `${prefix}/${file.name}` : file.name, prefix ? 'folder_entry' : 'file');
-    } else if (entry.isDirectory) {
-      const dirEntry = entry as FileSystemDirectoryEntry;
-      const reader = dirEntry.createReader();
-      const entries = await new Promise<FileSystemEntry[]>((resolve, reject) => {
-        const all: FileSystemEntry[] = [];
-        const readBatch = () => {
-          reader.readEntries((batch) => {
-            if (batch.length === 0) resolve(all);
-            else {
-              all.push(...batch);
-              readBatch();
-            }
-          }, reject);
-        };
-        readBatch();
-      });
-      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-      for (const child of entries) {
-        await traverseEntry(child, nextPrefix);
-      }
-    }
-  };
-
-  // The browser protects the drag data store once the drop handler yields.
-  const entries = Array.from(dataTransfer.items || [], (item) => item.webkitGetAsEntry?.())
-    .filter((entry): entry is FileSystemEntry => !!entry);
-  if (entries.length) {
-    for (const entry of entries) await traverseEntry(entry);
-    return { files, skipped };
-  }
-
-  for (const file of Array.from(dataTransfer.files || [])) {
-    await pushFile(file, file.name, 'file');
-  }
-  return { files, skipped };
-}
-
-export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSources, onIngested, onNext }) => {
+export const StepImport: React.FC<Props> = ({
+  workspaceId,
+  existingItems,
+  rawSources,
+  pendingDrop,
+  onConsumeDrop,
+  onDropNative,
+  onIngested,
+  onNext,
+}) => {
   const [viewingRaw, setViewingRaw] = useState<RawSourceRecord | null>(null);
   const [loadingRawId, setLoadingRawId] = useState('');
   const [dragging, setDragging] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [localPath, setLocalPath] = useState('');
   const [scanNote, setScanNote] = useState('');
+  const [dropNote, setDropNote] = useState('');
   const [skipNote, setSkipNote] = useState('');
   const [stagedFiles, setStagedFiles] = useState<RawInputFile[]>([]);
   const [splitMode, setSplitMode] = useState<SplitMode>('auto');
@@ -235,6 +91,8 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
+  const consumedDropId = useRef(0);
 
   const previewRequest = useRef(0);
   const beginPreview = () => {
@@ -248,6 +106,7 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
     if (files !== stagedFiles) setScanNote('');
     const payloadBytes = new TextEncoder().encode(JSON.stringify({ files, splitMode: mode })).length;
     if (payloadBytes > API_BODY_LIMIT_BYTES) {
+      setLoading(false);
       setPreview(null);
       setError(
         `本次上传总大小超过 ${API_BODY_LIMIT_MB} MB 上限（当前 ${formatByteSize(payloadBytes)}）。请分批上传，或使用下方「本地目录 / 文件路径只读直读」。`,
@@ -265,23 +124,72 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
     }
   };
 
-  const applyReadOutcome = async (outcome: ReadFilesOutcome) => {
-    const notice = formatSkippedNotice(outcome.skipped);
+  const applyReadOutcome = async (outcome: ReadFilesOutcome, autoSwitched = false) => {
+    const notice = formatSkippedNotice(outcome.skipped, outcome.truncated);
     setSkipNote(notice);
     if (outcome.files.length === 0) {
+      setLoading(false);
+      setDropNote('');
       setStagedFiles([]);
       setPreview(null);
       setError(notice || '未检测到可支持的文件。支持单文件 ≤ 20 MB 的纯文本/字幕、DOCX/XLSX/ODS/PDF 与图片。');
       return;
     }
+    setDropNote(
+      autoSwitched
+        ? `已自动切换至批量处理并载入 ${outcome.files.length} 个文件，确认整理预览后点击「确认导入」即可。`
+        : '',
+    );
     setStagedFiles(outcome.files);
     setSplitMode('auto');
     await runPreview(outcome.files, 'auto');
   };
 
+  const handleCapturedDrop = async (captured: CapturedDrop, autoSwitched = false) => {
+    setError('');
+    setScanNote('');
+    setDropNote('');
+    setLoading(true);
+    try {
+      const outcome = await readCapturedDrop(captured);
+      if (outcome.files.length > 0 || outcome.skipped.length > 0) {
+        await applyReadOutcome(outcome, autoSwitched);
+      } else {
+        setLoading(false);
+      }
+    } catch (err) {
+      setLoading(false);
+      setError(`读取拖入内容失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  useEffect(() => {
+    const reset = () => {
+      dragDepthRef.current = 0;
+      setDragging(false);
+    };
+    window.addEventListener('drop', reset);
+    window.addEventListener('dragend', reset);
+    window.addEventListener('blur', reset);
+    return () => {
+      window.removeEventListener('drop', reset);
+      window.removeEventListener('dragend', reset);
+      window.removeEventListener('blur', reset);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingDrop || pendingDrop.id === consumedDropId.current) return;
+    consumedDropId.current = pendingDrop.id;
+    onConsumeDrop?.(pendingDrop.id);
+    void handleCapturedDrop(pendingDrop.captured, pendingDrop.autoSwitched);
+  }, [pendingDrop, onConsumeDrop]);
+
   const handleFilesSelected = async (selected: File[], isFolder: boolean) => {
     if (selected.length === 0) return;
     setError('');
+    setDropNote('');
+    setLoading(true);
     try {
       const files: RawInputFile[] = [];
       const skipped: SkippedFile[] = [];
@@ -293,28 +201,29 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
       }
       await applyReadOutcome({ files, skipped });
     } catch (err) {
+      setLoading(false);
       setError(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
   const handleDrop = async (e: React.DragEvent) => {
-    e.preventDefault();
+    dragDepthRef.current = 0;
     setDragging(false);
-    setError('');
-    try {
-      const outcome = await readDroppedEntries(e.dataTransfer);
-      if (outcome.files.length > 0 || outcome.skipped.length > 0) {
-        await applyReadOutcome(outcome);
-      }
-    } catch (err) {
-      setError(`读取拖入内容失败：${err instanceof Error ? err.message : String(err)}`);
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (onDropNative) {
+      onDropNative(e.nativeEvent);
+      return;
     }
+    const captured = captureDataTransfer(e.dataTransfer);
+    await handleCapturedDrop(captured, false);
   };
 
   const handlePreviewPaste = async (textOverride?: string, nameOverride?: string) => {
     const text = textOverride ?? pasteText;
     if (!text.trim()) return;
     setSkipNote('');
+    setDropNote('');
     const file: RawInputFile = {
       name: nameOverride || '粘贴的原始内容.txt',
       relativePath: nameOverride || 'pasted-content',
@@ -331,6 +240,7 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
     const target = (pathOverride ?? localPath).trim();
     if (!target) return;
     setScanNote('');
+    setDropNote('');
     setSkipNote('');
     const request = beginPreview();
     try {
@@ -382,6 +292,7 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
       setStagedFiles([]);
       setPreview(null);
       setPasteText('');
+      setDropNote('');
       await onIngested();
       onNext();
     } catch (err) {
@@ -421,16 +332,33 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
         <div className="grid-2">
           <div
             className={`dropzone ${dragging ? 'dragging' : ''}`}
-            onDragOver={(e) => {
+            onDragEnter={(e) => {
+              if (!hasDraggedFiles(e.dataTransfer)) return;
               e.preventDefault();
+              dragDepthRef.current += 1;
               setDragging(true);
             }}
-            onDragLeave={() => setDragging(false)}
+            onDragOver={(e) => {
+              if (!hasDraggedFiles(e.dataTransfer)) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              setDragging(true);
+            }}
+            onDragLeave={(e) => {
+              if (dragDepthRef.current <= 0) return;
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                dragDepthRef.current = 0;
+                setDragging(false);
+                return;
+              }
+              dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+              if (dragDepthRef.current === 0) setDragging(false);
+            }}
             onDrop={handleDrop}
           >
             <p style={{ margin: '0 0 8px', fontWeight: 600 }}>拖入文件或整个文件夹到这里</p>
             <p className="muted" style={{ margin: '0 0 14px' }}>
-              支持 SRT / VTT / ASS 字幕（支持双文件自动配对）、DOCX / XLSX / ODS / PDF / TXT / Markdown / CSV / JSON / 聊天记录 / 图片 / 多文件目录（单文件 ≤ 20 MB）
+              支持 SRT / VTT / ASS / LRC 字幕（单语按条拆分、双文件自动配对）、DOCX / XLSX / ODS / PDF / TXT / Markdown / CSV / JSON / 聊天记录 / 图片 / 多文件目录（单文件 ≤ 20 MB）
             </p>
             <div className="row" style={{ justifyContent: 'center' }}>
               <button className="btn" onClick={() => fileInputRef.current?.click()}>
@@ -515,6 +443,12 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
             <div style={{ marginTop: 8, fontSize: 12, color: 'var(--success)' }}>{scanNote}</div>
           )}
         </div>
+
+        {dropNote && !error && (
+          <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: 'var(--primary-soft)', color: 'var(--primary)', fontSize: 13 }}>
+            {dropNote}
+          </div>
+        )}
 
         {skipNote && !error && (
           <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: 'var(--warn-soft, var(--surface-subtle))', color: 'var(--warn)', fontSize: 13 }}>

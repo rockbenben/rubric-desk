@@ -12,12 +12,14 @@ import { parseCapture } from '../shared/capture.js';
 import { createApp } from '../server/index.js';
 import { presets, type QuickRecord } from '../shared/quick.js';
 import {
+  BATCH_MAX_FILE_BYTES,
   classifyQuickFile,
   decodeTextBuffer,
   QUICK_MAX_IMAGE_BYTES,
   QUICK_MAX_TEXT_BYTES,
   resolveBatchMediaKind,
   resolveEffectiveMimeType,
+  routeSingleDroppedFile,
 } from '../shared/inputLimits.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -2540,6 +2542,155 @@ async function main() {
   );
   assert.equal(pastedAssPreview.detectedStructure, 'subtitle_entries');
   assert.equal(pastedAssPreview.totalItems, 1);
+
+  // Direct file drop routing & Tauri HTML5 drag-drop configuration
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'note.txt', type: 'text/plain', size: 1024 }),
+    { target: 'quick', kind: 'text' },
+  );
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'episode.srt', type: 'text/plain', size: 24 * 1024 }),
+    { target: 'batch', reason: 'structured_subtitle' },
+  );
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'clip.ass', type: '', size: 80 * 1024 }),
+    { target: 'batch', reason: 'structured_subtitle' },
+  );
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'song.lrc', type: '', size: 4 * 1024 }),
+    { target: 'batch', reason: 'structured_subtitle' },
+  );
+  assert.equal(
+    routeSingleDroppedFile({ name: 'huge.srt', type: 'text/plain', size: BATCH_MAX_FILE_BYTES + 1 }).target,
+    'error',
+  );
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'shot.png', type: 'image/png', size: 1024 * 200 }),
+    { target: 'quick', kind: 'image', mimeType: 'image/png' },
+  );
+
+  // Monolingual subtitle parsing: wrapped English terms/numbers must NOT split into fake 原文/译文
+  const monoZhSrt = [
+    '1',
+    '00:00:01,000 --> 00:00:03,000',
+    '大家好，欢迎来到今天的分享。',
+    '',
+    '2',
+    '00:00:03,500 --> 00:00:06,000',
+    '我们今天重点介绍',
+    'Gemini 2.5 Pro',
+    '',
+    '3',
+    '00:00:06,500 --> 00:00:09,000',
+    '整体速度提升了',
+    '100%',
+    '',
+    '4',
+    '00:00:09,500 --> 00:00:12,000',
+    '最后一步直接点击',
+    'OK',
+    '5',
+    '00:00:12,500 --> 00:00:15,000',
+    '感谢观看，下期再见！',
+  ].join('\n');
+  const monoZhPreview = previewParse(
+    [{ name: 'talk.zh.srt', mimeType: 'text/plain', content: monoZhSrt, kind: 'file' }],
+    'auto',
+  );
+  assert.equal(monoZhPreview.detectedStructure, 'subtitle_entries');
+  assert.match(monoZhPreview.structureLabel, /单语字幕/);
+  assert.equal(monoZhPreview.totalItems, 5);
+  assert.ok(monoZhPreview.items.every((it) => Boolean(it.fields['字幕文本']) && !it.fields['原文'] && !it.fields['译文']));
+  assert.equal(monoZhPreview.items[1].fields['字幕文本'], '我们今天重点介绍 Gemini 2.5 Pro');
+  assert.equal(monoZhPreview.items[2].fields['字幕文本'], '整体速度提升了 100%');
+
+  const monoSubRecs = recommendActions(
+    monoZhPreview.items.map((it, idx) => ({
+      ...it,
+      id: `mono_${idx}`,
+      workspaceId: 'ws_mono',
+      rawSourceId: 'raw_mono',
+      contentHash: `hm_${idx}`,
+      itemOrder: idx + 1,
+      status: 'pending',
+      lastError: '',
+      createdAt: new Date().toISOString(),
+    })),
+    'subtitle_entries',
+  );
+  assert.equal(monoSubRecs[0].id, 'rec_monolingual_subtitle_qa');
+  assert.ok(!monoSubRecs.some((r) => r.id === 'rec_subtitle_qa'));
+
+  // Single-cue monolingual subtitle with numeric second line must stay monolingual
+  const singleNumericCue = previewParse(
+    [{ name: 'single.srt', mimeType: 'text/plain', content: '1\n00:00:01,000 --> 00:00:02,000\n今日增长\n100%', kind: 'file' }],
+    'auto',
+  );
+  assert.equal(singleNumericCue.items[0].fields['字幕文本'], '今日增长 100%');
+  assert.equal(singleNumericCue.items[0].fields['原文'], undefined);
+
+  // LRC subtitle parsing & ensuring [HH:MM] chat logs are not misclassified as LRC
+  const lrcPreview = previewParse(
+    [{ name: 'demo.lrc', mimeType: 'text/plain', content: '[ti:Demo]\n[00:01.20]第一句歌词\n[00:05.50]第二句歌词', kind: 'file' }],
+    'auto',
+  );
+  assert.equal(lrcPreview.detectedStructure, 'subtitle_entries');
+  assert.equal(lrcPreview.totalItems, 2);
+  assert.equal(lrcPreview.items[0].fields['字幕文本'], '第一句歌词');
+
+  const shortTimeChat = previewParse(
+    [{ name: 'chat.txt', mimeType: 'text/plain', content: '[10:01] 小林: 今天发布\n[10:02] 小周: 收到', kind: 'paste' }],
+    'auto',
+  );
+  assert.equal(shortTimeChat.detectedStructure, 'chat_log');
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'report.pdf', type: 'application/pdf', size: 1024 * 500 }),
+    { target: 'batch', reason: 'rich_media' },
+  );
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'sheet.xlsx', type: '', size: 1024 * 500 }),
+    { target: 'batch', reason: 'rich_media' },
+  );
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'big.txt', type: 'text/plain', size: QUICK_MAX_TEXT_BYTES + 1024 }),
+    { target: 'batch', reason: 'size_exceeds_quick' },
+  );
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'big.png', type: 'image/png', size: QUICK_MAX_IMAGE_BYTES + 1024 }),
+    { target: 'batch', reason: 'size_exceeds_quick' },
+  );
+  assert.equal(
+    routeSingleDroppedFile({ name: 'huge.pdf', type: 'application/pdf', size: BATCH_MAX_FILE_BYTES + 1 }).target,
+    'error',
+  );
+  assert.equal(
+    routeSingleDroppedFile({ name: 'archive.zip', type: 'application/zip', size: 1024 }).target,
+    'error',
+  );
+  assert.equal(
+    routeSingleDroppedFile({ name: 'README', type: '', size: 256 }).target,
+    'needs_sniff',
+  );
+  assert.deepEqual(
+    routeSingleDroppedFile({ name: 'README', type: '', size: 256 }, new TextEncoder().encode('hello world')),
+    { target: 'quick', kind: 'text' },
+  );
+  assert.deepEqual(
+    routeSingleDroppedFile(
+      { name: 'BIGLOG', type: '', size: QUICK_MAX_TEXT_BYTES + 1024 },
+      new TextEncoder().encode('log line\n'),
+    ),
+    { target: 'batch', reason: 'size_exceeds_quick' },
+  );
+  assert.equal(
+    routeSingleDroppedFile({ name: 'BIN', type: '', size: 256 }, new Uint8Array([0x00, 0x01, 0x02])).target,
+    'error',
+  );
+  const tauriConf = JSON.parse(
+    fs.readFileSync(path.resolve('src-tauri/tauri.conf.json'), 'utf8'),
+  ) as { app?: { windows?: Array<{ dragDropEnabled?: boolean }> } };
+  assert.equal(tauriConf.app?.windows?.[0]?.dragDropEnabled, false);
+
   db.flush();
   fs.rmSync(tmpDir, { recursive: true, force: true });
   console.log('ALL SYNTHETIC ACCEPTANCE CHECKS PASSED!');

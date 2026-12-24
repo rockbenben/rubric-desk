@@ -13,9 +13,18 @@ export function recommendActions(
   const fieldKeys = Array.from(new Set(items.flatMap((i) => Object.keys(i.fields || {})))).slice(0, 6);
   const recommendations: RecommendedAction[] = [];
 
-  const looksLikeSubtitle =
-    items.some((item) => item.fields['原文'] && item.fields['译文']) ||
-    items.some((item) => /原文[:：]/.test(item.primaryText) && /译文[:：]/.test(item.primaryText));
+  const bilingualSubtitleCount = items.filter(
+    (item) =>
+      Boolean(item.fields['原文'] && item.fields['译文']) ||
+      (/原文[:：]/.test(item.primaryText) && /译文[:：]/.test(item.primaryText)),
+  ).length;
+  const looksLikeBilingualSubtitle =
+    items.length > 0 &&
+    (items.length <= 2 ? bilingualSubtitleCount >= 1 : bilingualSubtitleCount / items.length >= 0.4);
+  const looksLikeMonolingualSubtitle =
+    !looksLikeBilingualSubtitle &&
+    (detectedStructure === 'subtitle_entries' ||
+      items.some((item) => Boolean(item.fields['时间轴'] && item.fields['字幕文本'])));
   const looksLikeFeedback =
     /(退款|投诉|客服|反馈|订单|报错|崩溃|破损|工单|bug|refund|ticket|support|issue|体验)/i.test(sampleText);
   const looksLikeChat = detectedStructure === 'chat_log' || /(发言人|群聊|回复|@|待办|同步|确认)/.test(sampleText);
@@ -24,7 +33,7 @@ export function recommendActions(
     detectedStructure === 'markdown_sections' ||
     items.some((i) => i.primaryText.length > 300);
 
-  if (looksLikeSubtitle) {
+  if (looksLikeBilingualSubtitle) {
     recommendations.push({
       id: 'rec_subtitle_qa',
       title: '字幕翻译质量评分与返工质检（评分 + 返工标记 + 问题归类）',
@@ -97,6 +106,73 @@ export function recommendActions(
               stiff_literal: '生硬机翻腔：字面逐词拼接、语序西化、不像自然中文对白',
               tone_or_term_issue: '语气或术语不符：专有名词不一致、敬语/情绪语气与场景冲突',
             },
+            examples: [],
+            enabled: true,
+          },
+        ],
+      },
+    });
+  } else if (looksLikeMonolingualSubtitle) {
+    recommendations.push({
+      id: 'rec_monolingual_subtitle_qa',
+      title: '单语字幕校对与重点片段筛选（校对判定 + 问题归类 + 重点打分）',
+      reason: '检测到单语字幕条目（含时间轴），适合逐条排查错别字、语音识别误听、断句语病与合规风险，并按内容重点度打分定位高光片段。',
+      badge: '单语字幕推荐',
+      scheme: {
+        name: '单语字幕校对与筛选方案',
+        description: '对每条单语字幕进行人工校对判定、问题归类与重点片段打分。',
+        category: '字幕与视频处理',
+        selectedFields: fieldKeys.filter((k) => ['时间轴', '序号', '字幕文本'].includes(k)),
+        rules: [
+          {
+            key: 'needs_subtitle_fix',
+            name: '是否需要人工校对修改',
+            questionType: 'noul',
+            instructions: '判断这条单语字幕是否存在明显错别字、语音识别同音错词、断句残缺、严重语病或不当表述，需要人工修改。',
+            noulCriteria: {
+              true_description: '存在错别字、语音识别误听（同音错词）、漏字断句、语义不通或明显敏感/事实错误，需要人工校对。',
+              false_description: '表达清晰自然、无明显错词与语病，可直接作为成片字幕使用。',
+            },
+            noulThreshold: 0.55,
+            examples: [
+              {
+                id: 'mono_sub_pos',
+                polarity: 'positive',
+                text: '我们今天重点讲一下接口线流和熔断机智怎么配制。',
+              },
+              {
+                id: 'mono_sub_neg',
+                polarity: 'negative',
+                text: '我们今天重点讲一下接口限流和熔断机制怎么配置。',
+              },
+            ],
+            enabled: true,
+          },
+          {
+            key: 'subtitle_issue_type',
+            name: '字幕问题归类',
+            questionType: 'choice',
+            instructions: '如果这条字幕存在问题，将其归入最主要的一类；若质量良好则选「准确通顺」。',
+            choiceCriteria: {
+              clean_ok: '准确通顺：文字准确、断句自然，无明显问题',
+              typo_or_asr_error: '错别字或听写误识别：同音错字、专有名词拼写错误或语音转写错误',
+              awkward_or_broken: '断句残缺或语病：句子截断、口语重复杂乱或语法不通顺',
+              sensitive_or_risk: '敏感词或合规风险：存在违规表达、绝对化用语或明显事实争议',
+            },
+            examples: [],
+            enabled: true,
+          },
+          {
+            key: 'clip_highlight_score',
+            name: '重点 / 高光片段评分',
+            questionType: 'score',
+            instructions: '评估这条字幕对应片段的信息价值与重点程度（0 到 3 分），便于快速筛选需要剪辑或复核的关键时间轴。',
+            scoreCriteria: [
+              '0 - 过场/寒暄：纯语气词、停顿过渡或无实质信息内容',
+              '1 - 普通叙述：常规铺垫或一般性背景说明',
+              '2 - 有效要点：包含具体方法、结论或有价值细节',
+              '3 - 核心高光：关键结论、金句、重要转折或必看步骤',
+            ],
             examples: [],
             enabled: true,
           },

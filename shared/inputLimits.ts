@@ -1,8 +1,22 @@
 export const QUICK_MAX_TEXT_BYTES = 1024 * 1024; // 1 MiB
 export const QUICK_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MiB
 export const BATCH_MAX_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB
+export const MAX_BATCH_FILES = 200;
 export const API_BODY_LIMIT_MB = 50;
 export const API_BODY_LIMIT_BYTES = API_BODY_LIMIT_MB * 1024 * 1024;
+
+export const IGNORED_SCAN_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'dist-server',
+  'target',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.idea',
+  '.vscode',
+]);
 
 export type QuickImageMime = 'image/png' | 'image/jpeg' | 'image/webp';
 export type BatchMediaKind = 'image' | 'pdf' | 'docx' | 'excel';
@@ -24,6 +38,7 @@ export const BATCH_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif
 export const BATCH_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 export const RICH_DOC_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.xls', '.ods']);
 export const BATCH_BINARY_EXTS = new Set([...BATCH_IMAGE_EXTS, ...RICH_DOC_EXTS]);
+export const SUBTITLE_EXTS = new Set(['.srt', '.vtt', '.ass', '.ssa', '.lrc']);
 
 export const TEXT_EXTS = new Set([
   '.txt',
@@ -221,6 +236,10 @@ export function getFileExtension(name: string): string {
   const idx = base.lastIndexOf('.');
   if (idx <= 0 || idx === base.length - 1) return '';
   return base.slice(idx).toLowerCase();
+}
+
+export function isSubtitleFileName(name: string): boolean {
+  return SUBTITLE_EXTS.has(getFileExtension(name));
 }
 
 export function formatByteSize(bytes: number): string {
@@ -430,4 +449,55 @@ export function classifyQuickFile(
     message:
       '快速判断仅支持 PNG、JPEG、WebP 图片（≤ 5 MB）或纯文本文件（≤ 1 MB，含 TXT、Markdown、CSV、JSON、SRT/VTT/ASS 字幕等）。PDF、Word、Excel 等文件请使用批量处理。',
   };
+}
+
+export type SingleDropRoute =
+  | { target: 'quick'; kind: 'image'; mimeType: QuickImageMime }
+  | { target: 'quick'; kind: 'text' }
+  | { target: 'needs_sniff' }
+  | { target: 'batch'; reason: 'rich_media' | 'size_exceeds_quick' | 'structured_subtitle' }
+  | { target: 'error'; message: string };
+
+export function routeSingleDroppedFile(
+  file: { name: string; type?: string; size: number },
+  sampleBytes?: Uint8Array,
+): SingleDropRoute {
+  if (isSubtitleFileName(file.name)) {
+    if (file.size <= BATCH_MAX_FILE_BYTES) {
+      return { target: 'batch', reason: 'structured_subtitle' };
+    }
+    return {
+      target: 'error',
+      message: `文件大小超过 20 MB 单文件上限（当前 ${formatByteSize(file.size)}）。`,
+    };
+  }
+  const quick = classifyQuickFile(file, sampleBytes);
+  if (quick.kind === 'image') {
+    return { target: 'quick', kind: 'image', mimeType: quick.mimeType };
+  }
+  if (quick.kind === 'text') {
+    return { target: 'quick', kind: 'text' };
+  }
+  if (quick.kind === 'needs_sniff') {
+    return { target: 'needs_sniff' };
+  }
+  if (quick.reason === 'image_too_large' || quick.reason === 'text_too_large') {
+    if (file.size <= BATCH_MAX_FILE_BYTES) {
+      return { target: 'batch', reason: 'size_exceeds_quick' };
+    }
+    return {
+      target: 'error',
+      message: `文件大小超过 20 MB 单文件上限（当前 ${formatByteSize(file.size)}）。`,
+    };
+  }
+  if (resolveBatchMediaKind(file.name, file.type)) {
+    if (file.size <= BATCH_MAX_FILE_BYTES) {
+      return { target: 'batch', reason: 'rich_media' };
+    }
+    return {
+      target: 'error',
+      message: `文件大小超过 20 MB 单文件上限（当前 ${formatByteSize(file.size)}）。`,
+    };
+  }
+  return { target: 'error', message: quick.message };
 }

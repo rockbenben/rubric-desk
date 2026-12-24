@@ -1,7 +1,7 @@
-import { Layers, LayoutGrid, Settings, History, Zap } from 'lucide-react';
+import { Layers, LayoutGrid, Settings, History, Upload, Zap } from 'lucide-react';
 import { Daily, type Page } from './components/Daily';
 import { presets } from '../shared/quick';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AppSettingsView,
   ProcessingScheme,
@@ -9,6 +9,15 @@ import type {
   WorkspaceSummary,
 } from '../shared/types';
 import { api, type WorkspaceDetailResponse } from './api';
+import {
+  captureDataTransfer,
+  hasDraggedFiles,
+  isInteractiveDialogOpen,
+  markDropEventHandled,
+  resolveSingleDropRoute,
+  type PendingBatchDrop,
+  type PendingQuickDrop,
+} from './fileDrop';
 import { StepImport } from './components/StepImport';
 import { StepRules } from './components/StepRules';
 import { StepTrialAndPrivacy } from './components/StepTrialAndPrivacy';
@@ -36,6 +45,143 @@ export default function App() {
   const [schemes, setSchemes] = useState<ProcessingScheme[]>([]);
   const [settings, setSettings] = useState<AppSettingsView | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [windowDragging, setWindowDragging] = useState(false);
+  const [pendingQuickDrop, setPendingQuickDrop] = useState<PendingQuickDrop | null>(null);
+  const [pendingBatchDrop, setPendingBatchDrop] = useState<PendingBatchDrop | null>(null);
+  const pageRef = useRef<Page>(page);
+  const dragDepthRef = useRef(0);
+  const dropSeqRef = useRef(0);
+
+  useEffect(() => {
+    pageRef.current = page;
+  }, [page]);
+
+  const handleConsumeQuickDrop = useCallback(
+    (id: number) => setPendingQuickDrop((prev) => (prev?.id === id ? null : prev)),
+    [],
+  );
+  const handleConsumeBatchDrop = useCallback(
+    (id: number) => setPendingBatchDrop((prev) => (prev?.id === id ? null : prev)),
+    [],
+  );
+
+  const handleFileDrop = useCallback(async (event: DragEvent) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setWindowDragging(false);
+    if (!markDropEventHandled(event)) return;
+    if (isInteractiveDialogOpen() || !event.dataTransfer) return;
+
+    const captured = captureDataTransfer(event.dataTransfer);
+    if (captured.entries.length === 0 && captured.files.length === 0) return;
+
+    const id = ++dropSeqRef.current;
+    if (pageRef.current === 'batch') {
+      setStep('import');
+      setPendingBatchDrop({ id, captured, autoSwitched: false });
+      return;
+    }
+
+    if (captured.hasDirectory || captured.files.length > 1 || captured.entries.length > 1) {
+      setPage('batch');
+      setStep('import');
+      setPendingBatchDrop({ id, captured, autoSwitched: true });
+      return;
+    }
+
+    let singleFile = captured.files[0];
+    if (!singleFile && captured.entries.length === 1 && captured.entries[0].isFile) {
+      try {
+        singleFile = await new Promise<File>((resolve, reject) =>
+          (captured.entries[0] as FileSystemFileEntry).file(resolve, reject),
+        );
+      } catch {
+        setPage('quick');
+        setPendingQuickDrop({
+          id,
+          error: '无法读取该文件（可能被占用或缺少读取权限）。',
+        });
+        return;
+      }
+    }
+
+    if (!singleFile) {
+      setPage('batch');
+      setStep('import');
+      setPendingBatchDrop({ id, captured, autoSwitched: true });
+      return;
+    }
+
+    const route = await resolveSingleDropRoute(singleFile);
+    if (route.target === 'quick') {
+      setPage('quick');
+      setPendingQuickDrop({ id, file: singleFile });
+      return;
+    }
+    if (route.target === 'batch') {
+      setPage('batch');
+      setStep('import');
+      setPendingBatchDrop({ id, captured, autoSwitched: true });
+      return;
+    }
+    setPage('quick');
+    setPendingQuickDrop({ id, error: route.message });
+  }, []);
+
+  useEffect(() => {
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      if (!isInteractiveDialogOpen()) {
+        setWindowDragging(true);
+      }
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      const blocked = isInteractiveDialogOpen();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = blocked ? 'none' : 'copy';
+      }
+      setWindowDragging(!blocked);
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (dragDepthRef.current <= 0) return;
+      if (!e.relatedTarget) {
+        dragDepthRef.current = 0;
+        setWindowDragging(false);
+        return;
+      }
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setWindowDragging(false);
+      }
+    };
+    const onDrop = (e: DragEvent) => {
+      void handleFileDrop(e);
+    };
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setWindowDragging(false);
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    window.addEventListener('dragend', resetDrag);
+    window.addEventListener('blur', resetDrag);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+      window.removeEventListener('dragend', resetDrag);
+      window.removeEventListener('blur', resetDrag);
+    };
+  }, [handleFileDrop]);
 
   const loadWorkspaceDetail = useCallback(async (wsId: string) => {
     const [d, rec, sch, wsList] = await Promise.all([
@@ -153,6 +299,9 @@ export default function App() {
       </header>
       {startupError && <p role="alert" className="card">本地服务加载失败，请刷新重试。{startupError}</p>}
       {settings && <Daily page={page} navigate={setPage} schemes={schemes} reload={reloadTemplates} settings={settings}
+        pendingDrop={pendingQuickDrop}
+        onConsumeDrop={handleConsumeQuickDrop}
+        onDropNative={handleFileDrop}
         refreshReviews={() => detail ? loadWorkspaceDetail(detail.workspace.id) : reloadTemplates()}/>}
       <div hidden={page !== 'batch'}>
         <div className="topbar-controls batch-controls">
@@ -211,6 +360,9 @@ export default function App() {
                 workspaceId={detail.workspace.id}
                 existingItems={detail.items}
                 rawSources={detail.rawSources}
+                pendingDrop={pendingBatchDrop}
+                onConsumeDrop={handleConsumeBatchDrop}
+                onDropNative={handleFileDrop}
                 onIngested={() => loadWorkspaceDetail(detail.workspace.id)}
                 onNext={() => setStep('rules')}
               />
@@ -272,6 +424,20 @@ export default function App() {
           onClose={() => setShowSettings(false)}
           onSaved={(next) => setSettings(next)}
         />
+      )}
+
+      {windowDragging && (
+        <div className="window-drop-overlay" aria-hidden="true">
+          <div className="window-drop-card">
+            <Upload size={28} />
+            <strong>{page === 'batch' ? '松开即可导入文件或文件夹' : '松开即可直接拖入文件'}</strong>
+            <span>
+              {page === 'batch'
+                ? '支持多文件、文件夹、DOCX / XLSX / ODS / PDF / 字幕 / 文本与图片，将在批量处理中自动整理'
+                : '单张图片或纯文本将直接进入快速判断；字幕文件、多文件、文件夹或 PDF / Office 将自动转入批量处理'}
+            </span>
+          </div>
+        </div>
       )}
     </div>
   );

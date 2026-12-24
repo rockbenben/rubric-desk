@@ -536,7 +536,7 @@ const PARSERS: MaterialParser[] = [
 
 const SPLIT_MODE_OPTIONS: Array<{ value: SplitMode; label: string }> = [
   { value: 'auto', label: '自动识别（推荐）' },
-  { value: 'subtitle_cue', label: '按字幕条目拆分（SRT / VTT / ASS）' },
+  { value: 'subtitle_cue', label: '按字幕条目拆分（SRT / VTT / ASS / LRC）' },
   { value: 'table_row', label: '按表格行拆分' },
   { value: 'json_record', label: '按 JSON 记录拆分' },
   { value: 'chat_turn', label: '按聊天发言拆分' },

@@ -5,22 +5,11 @@ import {
   BATCH_BINARY_EXTS,
   BATCH_MAX_FILE_BYTES,
   decodeTextBuffer,
+  IGNORED_SCAN_DIRS,
+  MAX_BATCH_FILES,
   MIME_MAP,
   TEXT_EXTS,
 } from '../../shared/inputLimits.js';
-
-const IGNORED_DIRS = new Set([
-  '.git',
-  'node_modules',
-  'dist',
-  'dist-server',
-  'target',
-  '__pycache__',
-  '.venv',
-  'venv',
-  '.idea',
-  '.vscode',
-]);
 
 export interface LocalScanResult {
   rootPath: string;
@@ -38,7 +27,7 @@ export function scanLocalPath(
     throw new Error(`本地路径不存在：${resolved}`);
   }
 
-  const maxFiles = Math.max(1, Math.min(500, opts?.maxFiles ?? 200));
+  const maxFiles = Math.max(1, Math.min(500, opts?.maxFiles ?? MAX_BATCH_FILES));
   const maxBytes = opts?.maxFileSizeMb !== undefined ? Math.max(1, opts.maxFileSizeMb) * 1024 * 1024 : BATCH_MAX_FILE_BYTES;
   const files: RawInputFile[] = [];
   let skippedCount = 0;
@@ -111,7 +100,7 @@ export function scanLocalPath(
       if (entry.name.startsWith('.') && entry.name !== '.env.example') continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
+        if (IGNORED_SCAN_DIRS.has(entry.name)) continue;
         walk(full);
       } else if (entry.isFile()) {
         const rel = path.relative(resolved, full).replace(/\\/g, '/');

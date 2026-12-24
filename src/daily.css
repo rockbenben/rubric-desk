@@ -60,6 +60,12 @@ a[aria-disabled=true] { opacity: .5; pointer-events: none; }
   overflow: hidden;
 }
 .composer:focus-within { border-color: #868bec; }
+.composer.dragging {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 3px rgba(75, 80, 216, 0.14);
+}
+.composer.dragging textarea { background: transparent; }
 .composer textarea {
   display: block;
   padding: 22px 24px 8px;

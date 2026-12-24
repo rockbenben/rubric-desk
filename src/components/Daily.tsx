@@ -11,6 +11,7 @@ import {
   QUICK_MAX_TEXT_BYTES,
 } from '../../shared/inputLimits';
 import { api } from '../api';
+import { hasDraggedFiles, type PendingQuickDrop } from '../fileDrop';
 import type { Capture } from '../../shared/capture';
 import { DesktopShortcuts } from './DesktopShortcuts';
 import { accuracy, DeclineSummary, MonitorButton, MonitorDialog } from './ReleaseMonitor';
@@ -39,13 +40,16 @@ function Rate({ counts, label }: { counts?: Counts; label: string }) {
   </div>;
 }
 
-export function Daily({ page, navigate, schemes, reload, settings, refreshReviews }: {
+export function Daily({ page, navigate, schemes, reload, settings, refreshReviews, pendingDrop, onConsumeDrop, onDropNative }: {
   refreshReviews: () => Promise<void>;
   page: Page;
   navigate: (page: Page) => void;
   schemes: ProcessingScheme[];
   reload: () => Promise<void>;
   settings: AppSettings;
+  pendingDrop?: PendingQuickDrop | null;
+  onConsumeDrop?: (id: number) => void;
+  onDropNative?: (event: DragEvent) => void;
 }) {
   const [pending, setPending] = useState<Capture>();
   const [text, setText] = useState('');
@@ -78,6 +82,9 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
   const [editor, setEditor] = useState<{ value: Template; id?: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
+  const consumedDropId = useRef(0);
   const file = useRef<HTMLInputElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const templates = [...schemes, ...presets].sort((a, b) => Number(stars.includes(b.id)) - Number(stars.includes(a.id)));
@@ -112,7 +119,43 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
     nextDay();
     return () => { current = false; window.clearTimeout(timer); window.removeEventListener('focus', refresh); };
   }, [page, history, schemes, monitorId, settings, versions, holdouts, backtest, priority]);
+  useEffect(() => {
+    const reset = () => {
+      dragDepth.current = 0;
+      setDragging(false);
+    };
+    window.addEventListener('drop', reset);
+    window.addEventListener('dragend', reset);
+    window.addEventListener('blur', reset);
+    return () => {
+      window.removeEventListener('drop', reset);
+      window.removeEventListener('dragend', reset);
+      window.removeEventListener('blur', reset);
+    };
+  }, []);
   useEffect(() => { setSearch(''); }, [page]);
+  useEffect(() => {
+    if (!pendingDrop || pendingDrop.id === consumedDropId.current) return;
+    consumedDropId.current = pendingDrop.id;
+    onConsumeDrop?.(pendingDrop.id);
+    if (busy) {
+      setError('正在判断中，请等待当前判断完成后再拖入文件。');
+      return;
+    }
+    if (pendingDrop.error) {
+      setError(pendingDrop.error);
+      return;
+    }
+    if (pendingDrop.file) {
+      if (record) {
+        setText('');
+        setImage(undefined);
+        setRecord(undefined);
+      }
+      void attach(pendingDrop.file);
+      requestAnimationFrame(() => field.current?.focus());
+    }
+  }, [pendingDrop, busy, record, onConsumeDrop]);
   const useTemplate = (id: string) => {
     if (record) {
       setText(record.text);
@@ -325,9 +368,38 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
       <label><Search size={16}/><input placeholder={library ? '搜索模板或问题' : '搜索材料、模板或复核结论'}
         value={search} onChange={e => setSearch(e.target.value)}/></label>
     </div>}
-    {quick && !record && <section className="composer" onDragOver={e => e.preventDefault()}
-      onDrop={e => {
+    {quick && !record && <section className={`composer${dragging ? ' dragging' : ''}`}
+      onDragEnter={e => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
         e.preventDefault();
+        dragDepth.current += 1;
+        setDragging(true);
+      }}
+      onDragOver={e => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+        setDragging(true);
+      }}
+      onDragLeave={e => {
+        if (dragDepth.current <= 0) return;
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          dragDepth.current = 0;
+          setDragging(false);
+          return;
+        }
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragging(false);
+      }}
+      onDrop={e => {
+        dragDepth.current = 0;
+        setDragging(false);
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        e.preventDefault();
+        if (onDropNative) {
+          onDropNative(e.nativeEvent);
+          return;
+        }
         const droppedEntries = Array.from(e.dataTransfer.items || [], item => item.webkitGetAsEntry?.());
         if (droppedEntries.some(entry => entry?.isDirectory)) {
           setError('快速判断不支持文件夹，请使用批量处理。');
@@ -351,13 +423,13 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
       }}
       onKeyDown={e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') void run(); }}>
       <textarea ref={field} aria-label="判断内容" value={text} disabled={busy} onChange={e => setText(e.target.value)}
-        placeholder="在这里输入或粘贴要判断的内容，也可以直接粘贴截图…"/>
+        placeholder="在这里输入、粘贴，或直接拖入图片 / 文本文件（字幕、多文件、文件夹及 PDF / Office 将自动转入批量处理）…"/>
       {image && <div className="attachment"><img src={image} alt="待判断图片"/><button className="plain" aria-label="移除图片" onClick={() => setImage(undefined)}><X size={16}/></button></div>}
       <div className="desk-line file-line">
         <input ref={file} type="file" hidden accept={QUICK_FILE_ACCEPT}
           onChange={e => { const f = e.target.files?.[0]; if (f) void attach(f); e.target.value = ''; }}/>
         <button className="plain" onClick={() => file.current?.click()}><ImagePlus size={17}/>添加图片或文本</button>
-        <span>{text.length} 字</span>
+        <span>支持直接拖入文件 · {text.length} 字</span>
       </div>
       <div className="ask">
         <div className="question-row">
