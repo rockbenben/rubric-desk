@@ -475,6 +475,14 @@ export async function refineRulesWithExternalLlm(params: {
   if (!endpoint) {
     throw new Error('请先在「设置」中填写 OpenAI 兼容接口地址，或从预设 Provider 中选择。');
   }
+  try {
+    const parsedUrl = new URL(endpoint);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error('invalid protocol');
+    }
+  } catch {
+    throw new Error('规则细化接口地址格式无效，请填写以 http:// 或 https:// 开头的完整地址。');
+  }
   const apiKey = (settings.refinerApiKey || '').trim();
   const model = (settings.refinerModel || '').trim();
   const catalogProvider = findCatalogProviderByEndpoint(endpoint, 'openai');

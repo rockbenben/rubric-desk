@@ -35,6 +35,14 @@ export class LocalDecisionAdapter implements DecisionModelAdapter {
     if (!endpoint) {
       throw new Error('尚未填写本地判断模型接口地址，请先在「模型与配额设置」中配置（如 http://127.0.0.1:8080/v1/decisions）。');
     }
+    try {
+      const parsedUrl = new URL(endpoint);
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new Error('invalid protocol');
+      }
+    } catch {
+      throw new Error('本地判断模型接口地址格式无效，请填写以 http:// 或 https:// 开头的完整地址。');
+    }
     const apiKey = (this.opts.apiKey || '').trim();
     const modelId = (params.model || '').trim() || 'local-decision';
 

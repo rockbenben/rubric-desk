@@ -35,7 +35,9 @@ export const StepReviewExport: React.FC<Props> = ({
   const [overrideVal, setOverrideVal] = useState('');
   const [noteVal, setNoteVal] = useState('');
   const [saving, setSaving] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
 
   const resultMap = useMemo(() => {
     const m = new Map<string, DecisionResult>();
@@ -153,12 +155,27 @@ export const StepReviewExport: React.FC<Props> = ({
   const isFiltered =
     filter !== 'all' || Boolean(searchQuery.trim()) || Boolean(verdictFilterRuleId && verdictFilterValue);
 
-  const buildExportUrl = (format: 'xlsx' | 'csv' | 'json' | 'md') => {
-    const base = `/api/workspaces/${workspaceId}/export?format=${format}`;
-    if (exportFilteredOnly && isFiltered && filteredItems.length < items.length) {
-      return `${base}&itemIds=${encodeURIComponent(filteredItems.map((i) => i.id).join(','))}`;
+  const handleExport = async (format: 'xlsx' | 'csv' | 'json' | 'md') => {
+    if (exporting || (exportFilteredOnly && !filteredItems.length)) return;
+    setExporting(true);
+    setError('');
+    try {
+      const itemIds =
+        exportFilteredOnly && isFiltered && filteredItems.length < items.length
+          ? filteredItems.map((i) => i.id)
+          : undefined;
+      const { blob, filename } = await api.exportWorkspace(workspaceId, format, itemIds);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExporting(false);
     }
-    return base;
   };
 
   const handleSaveReview = async (
@@ -170,12 +187,15 @@ export const StepReviewExport: React.FC<Props> = ({
   ) => {
     setSaving(true);
     setNotice('');
+    setError('');
     try {
       await api.saveReview(workspaceId, { itemId, ruleId, status, overrideVerdict, note });
       setEditingKey(null);
       setOverrideVal('');
       setNoteVal('');
       await onReviewed();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -188,6 +208,7 @@ export const StepReviewExport: React.FC<Props> = ({
   ) => {
     setSaving(true);
     setNotice('');
+    setError('');
     try {
       const sampleText = `${item.title}: ${item.primaryText}`.slice(0, 260);
       await api.addRuleExample(rule.id, {
@@ -201,7 +222,7 @@ export const StepReviewExport: React.FC<Props> = ({
         `已将该条目加入「${rule.name}」的${polarity === 'positive' ? '正例' : '反例'}示范，规则版本已自动递增，回到「批量执行」可一键增量重评。`,
       );
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : String(e));
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
     }
@@ -210,11 +231,14 @@ export const StepReviewExport: React.FC<Props> = ({
   const handleBulkApprove = async () => {
     setSaving(true);
     setNotice('');
+    setError('');
     try {
       const threshold = Math.max(0.85, lowConfidenceThreshold);
       const res = await api.bulkApproveReviews(workspaceId, threshold, filteredItems.map(item => item.id));
       await onReviewed();
       setNotice(`已一键批量确认 ${res.approvedCount} 条高置信度（≥${Math.round(threshold * 100)}%）结果，剩余低置信度条目可重点复核。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -312,20 +336,42 @@ export const StepReviewExport: React.FC<Props> = ({
                 仅导出当前筛选（{filteredItems.length} 条）
               </label>
             )}
-            <a className="btn btn-primary btn-sm" aria-disabled={exportFilteredOnly && !filteredItems.length} href={exportFilteredOnly && !filteredItems.length ? undefined : buildExportUrl('xlsx')} download>
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={exporting || (exportFilteredOnly && !filteredItems.length)}
+              onClick={() => void handleExport('xlsx')}
+            >
               导出 Excel (.xlsx)
-            </a>
-            <a className="btn btn-soft btn-sm" aria-disabled={exportFilteredOnly && !filteredItems.length} href={exportFilteredOnly && !filteredItems.length ? undefined : buildExportUrl('csv')} download>
+            </button>
+            <button
+              className="btn btn-soft btn-sm"
+              disabled={exporting || (exportFilteredOnly && !filteredItems.length)}
+              onClick={() => void handleExport('csv')}
+            >
               导出 CSV
-            </a>
-            <a className="btn btn-sm" aria-disabled={exportFilteredOnly && !filteredItems.length} href={exportFilteredOnly && !filteredItems.length ? undefined : buildExportUrl('json')} download>
+            </button>
+            <button
+              className="btn btn-sm"
+              disabled={exporting || (exportFilteredOnly && !filteredItems.length)}
+              onClick={() => void handleExport('json')}
+            >
               导出 JSON
-            </a>
-            <a className="btn btn-sm" aria-disabled={exportFilteredOnly && !filteredItems.length} href={exportFilteredOnly && !filteredItems.length ? undefined : buildExportUrl('md')} download>
+            </button>
+            <button
+              className="btn btn-sm"
+              disabled={exporting || (exportFilteredOnly && !filteredItems.length)}
+              onClick={() => void handleExport('md')}
+            >
               导出 Markdown
-            </a>
+            </button>
           </div>
         </div>
+
+        {error && (
+          <div style={{ marginBottom: 12, padding: '8px 12px', borderRadius: 8, background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: 13 }}>
+            {error}
+          </div>
+        )}
 
         <div className="row" style={{ marginBottom: 10, flexWrap: 'wrap' }}>
           <button className={`btn btn-sm ${filter === 'all' ? 'btn-soft' : ''}`} onClick={() => setFilter('all')}>

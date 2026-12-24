@@ -35,7 +35,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 async function readEvents<T extends TestEvent | RankingEvent | SupplementEvent>(response: Response, emit: (event: T) => void) {
-  if (!response.ok || !response.body) throw new Error((await response.json()).error || '无法启动回测。');
+  if (!response.ok || !response.body) {
+    const data = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(data.error || `无法启动回测 (${response.status})。`);
+  }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
   while (true) {
@@ -44,6 +47,7 @@ async function readEvents<T extends TestEvent | RankingEvent | SupplementEvent>(
     const lines = (pending + value).split('\n');
     pending = lines.pop()!;
     for (const line of lines) {
+      if (!line.trim()) continue;
       const event: T = JSON.parse(line);
       if ('error' in event) throw new Error(event.error);
       emit(event);
@@ -232,6 +236,36 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  exportWorkspace: async (
+    workspaceId: string,
+    format: 'xlsx' | 'csv' | 'json' | 'md',
+    itemIds?: string[],
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const resp = await fetch(`/api/workspaces/${workspaceId}/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ format, ...(itemIds !== undefined ? { itemIds } : {}) }),
+    });
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({})) as { error?: string };
+      throw new Error(data.error || `导出失败 (${resp.status})`);
+    }
+    const disposition = resp.headers.get('Content-Disposition') || '';
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainMatch = disposition.match(/filename="([^"]+)"/i);
+    let filename = `decision-desk.${format}`;
+    if (utf8Match) {
+      try {
+        filename = decodeURIComponent(utf8Match[1]);
+      } catch {
+        filename = plainMatch?.[1] || filename;
+      }
+    } else if (plainMatch) {
+      filename = plainMatch[1];
+    }
+    return { blob: await resp.blob(), filename };
+  },
 
   backtestPlan: (id: string, query = '') => request<TestPlan>(`/api/backtests/${id}${query}`),
   examplePool: (id: string) => request<ExamplePool>(`/api/backtests/${id}/examples`),

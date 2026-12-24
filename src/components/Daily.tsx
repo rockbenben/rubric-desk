@@ -3,6 +3,13 @@ import { ArrowRight, BookmarkPlus, ChevronRight, CircleHelp, Copy, FileCheck2, H
   Inbox, ListOrdered, MessageSquareText, Pencil, Plus, Search, ShieldCheck, Star, Trash2, X, Zap } from 'lucide-react';
 import type { AppSettings, ProcessingScheme } from '../../shared/types';
 import { presets, question, type QuickRecord, type Template } from '../../shared/quick';
+import {
+  classifyQuickFile,
+  decodeTextBuffer,
+  formatByteSize,
+  QUICK_FILE_ACCEPT,
+  QUICK_MAX_TEXT_BYTES,
+} from '../../shared/inputLimits';
 import { api } from '../api';
 import type { Capture } from '../../shared/capture';
 import { DesktopShortcuts } from './DesktopShortcuts';
@@ -49,7 +56,14 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
   const [selected, setSelected] = useState('');
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('全部');
-  const [stars, setStars] = useState<string[]>(() => JSON.parse(localStorage.getItem('desk-stars') || '[]'));
+  const [stars, setStars] = useState<string[]>(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem('desk-stars') || '[]');
+      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
   const [daily, setDaily] = useState<DailyReviews>();
   const [priority, setPriority] = useState<{ template: ProcessingScheme; target: number; daily?: DailyReviews }>();
   const [versions, setVersions] = useState<{ template: ProcessingScheme; supplement?: number }>();
@@ -112,23 +126,56 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
   };
   const attach = async (f: File) => {
     setError('');
-    if (/\.(txt|md|csv|json)$/i.test(f.name) && f.size <= 100000) {
-      setText(await f.text());
-      return;
+    try {
+      let kind = classifyQuickFile({ name: f.name, type: f.type, size: f.size });
+      if (kind.kind === 'needs_sniff') {
+        const sample = new Uint8Array(await f.slice(0, 8192).arrayBuffer());
+        kind = classifyQuickFile({ name: f.name, type: f.type, size: f.size }, sample);
+      }
+      if (kind.kind === 'error') {
+        setError(kind.message);
+        return;
+      }
+      if (kind.kind === 'text') {
+        const decoded = decodeTextBuffer(new Uint8Array(await f.arrayBuffer()));
+        if (!decoded.isText) {
+          setError('该文件包含二进制内容，无法作为纯文本读取。请使用批量处理。');
+          return;
+        }
+        if (!decoded.text.trim()) {
+          setError('该文本文件为空，请重新选择。');
+          return;
+        }
+        setText(decoded.text);
+        return;
+      }
+      if (kind.kind !== 'image') return;
+      const imageMime = kind.mimeType;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const raw = String(reader.result || '');
+        const comma = raw.indexOf(',');
+        if (comma < 0) {
+          setError('无法读取图片，请重新选择。');
+          return;
+        }
+        setImage(`data:${imageMime};base64,${raw.slice(comma + 1)}`);
+      };
+      reader.onerror = () => setError('无法读取图片，请重新选择。');
+      reader.readAsDataURL(f);
+    } catch {
+      setError('无法读取该文件（可能为文件夹或缺少读取权限）。文件夹或多文件请使用批量处理。');
     }
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type) || f.size > 5242880) {
-      setError('请选择 5 MB 以内的 PNG、JPEG、WebP 图片或 100 KB 以内的纯文本文件。其他文件请使用批量处理。');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => setImage(String(reader.result));
-    reader.onerror = () => setError('无法读取图片，请重新选择。');
-    reader.readAsDataURL(f);
   };
   const customTemplate = { ...blank, rules: [question(custom.trim().slice(0, 48), custom.trim())] };
   const canRun = !busy && Boolean(text.trim() || image) && Boolean(active || custom.trim());
   const run = async () => {
     if (!canRun) return;
+    const textBytes = new TextEncoder().encode(text).length;
+    if (textBytes > QUICK_MAX_TEXT_BYTES) {
+      setError(`文本内容超过 1 MB 上限（当前 ${formatByteSize(textBytes)}）。大段材料请使用批量处理。`);
+      return;
+    }
     if (cloud && !window.confirm('将向 Gemini 发送脱敏后的正文、问题及示例，以及分类或评分标准。' +
       (image ? '图片将原样发送，请先检查敏感内容。' : '') + '确认继续？')) return;
     setBusy(true);
@@ -279,14 +326,35 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
         value={search} onChange={e => setSearch(e.target.value)}/></label>
     </div>}
     {quick && !record && <section className="composer" onDragOver={e => e.preventDefault()}
-      onDrop={e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) void attach(f); }}
-      onPaste={e => { const f = e.clipboardData.files[0]; if (f) { e.preventDefault(); void attach(f); } }}
+      onDrop={e => {
+        e.preventDefault();
+        const droppedEntries = Array.from(e.dataTransfer.items || [], item => item.webkitGetAsEntry?.());
+        if (droppedEntries.some(entry => entry?.isDirectory)) {
+          setError('快速判断不支持文件夹，请使用批量处理。');
+          return;
+        }
+        if (e.dataTransfer.files.length > 1) {
+          setError('快速判断一次仅支持 1 个文件，多文件或双语字幕配对请使用批量处理。');
+          return;
+        }
+        const f = e.dataTransfer.files[0];
+        if (f) void attach(f);
+      }}
+      onPaste={e => {
+        if (e.clipboardData.files.length > 1) {
+          e.preventDefault();
+          setError('快速判断一次仅支持 1 个文件，多文件或双语字幕配对请使用批量处理。');
+          return;
+        }
+        const f = e.clipboardData.files[0];
+        if (f) { e.preventDefault(); void attach(f); }
+      }}
       onKeyDown={e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') void run(); }}>
       <textarea ref={field} aria-label="判断内容" value={text} disabled={busy} onChange={e => setText(e.target.value)}
         placeholder="在这里输入或粘贴要判断的内容，也可以直接粘贴截图…"/>
       {image && <div className="attachment"><img src={image} alt="待判断图片"/><button className="plain" aria-label="移除图片" onClick={() => setImage(undefined)}><X size={16}/></button></div>}
       <div className="desk-line file-line">
-        <input ref={file} type="file" hidden accept="image/png,image/jpeg,image/webp,.txt,.md,.csv,.json"
+        <input ref={file} type="file" hidden accept={QUICK_FILE_ACCEPT}
           onChange={e => { const f = e.target.files?.[0]; if (f) void attach(f); e.target.value = ''; }}/>
         <button className="plain" onClick={() => file.current?.click()}><ImagePlus size={17}/>添加图片或文本</button>
         <span>{text.length} 字</span>

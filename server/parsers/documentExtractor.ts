@@ -19,7 +19,8 @@ export function isRichBinaryDocument(file: Pick<RawInputFile, 'name' | 'mimeType
   if (
     EXCEL_EXT_RE.test(name) ||
     mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
-    mime === 'application/vnd.ms-excel'
+    mime === 'application/vnd.ms-excel' ||
+    mime === 'application/vnd.oasis.opendocument.spreadsheet'
   ) {
     return 'excel';
   }

@@ -11,6 +11,14 @@ import { addExample, exampleDestination, prediction, type TemplateStats } from '
 import { parseCapture } from '../shared/capture.js';
 import { createApp } from '../server/index.js';
 import { presets, type QuickRecord } from '../shared/quick.js';
+import {
+  classifyQuickFile,
+  decodeTextBuffer,
+  QUICK_MAX_IMAGE_BYTES,
+  QUICK_MAX_TEXT_BYTES,
+  resolveBatchMediaKind,
+  resolveEffectiveMimeType,
+} from '../shared/inputLimits.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -27,6 +35,7 @@ import { buildCloudPayload, previewCloudPayload } from '../server/engine/payload
 import { compileQuestions } from '../server/engine/questionBuilder.js';
 import { BatchRunner } from '../server/engine/batchRunner.js';
 import { LocalMockDecisionAdapter } from '../server/adapters/localMockAdapter.js';
+import { LocalDecisionAdapter } from '../server/adapters/localDecision.js';
 import { resolveModelId } from '../server/adapters/geminiDecision.js';
 import { resolveDecisionModel } from '../server/adapters/registry.js';
 import {
@@ -2273,10 +2282,264 @@ async function main() {
     await reopened.init();
     assert.deepEqual(reopened.reviewContributions(anchor).map(c => [c.days, c.quick]), [[7, 1], [30, 3]]);
     reopened.flush();
+
+    console.log('45. Checking input format/size limits, subtitle decoding, and server guards...');
+    // 85 KB .ass subtitle must be accepted in Quick mode even with empty or generic MIME type
+    assert.deepEqual(classifyQuickFile({ name: 'episode01.ass', type: '', size: 85 * 1024 }), { kind: 'text' });
+    assert.deepEqual(
+      classifyQuickFile({ name: 'episode01.ass', type: 'application/octet-stream', size: 85 * 1024 }),
+      { kind: 'text' },
+    );
+    assert.deepEqual(classifyQuickFile({ name: 'clip.srt', type: '', size: QUICK_MAX_TEXT_BYTES }), { kind: 'text' });
+    const overText = classifyQuickFile({ name: 'huge.ass', type: '', size: QUICK_MAX_TEXT_BYTES + 1 });
+    assert.equal(overText.kind, 'error');
+    assert.equal(overText.reason, 'text_too_large');
+
+    // Unknown extension plain text falls back to content sniffing (including truncated multi-byte UTF-8 boundary)
+    assert.deepEqual(classifyQuickFile({ name: 'notes.custom', type: '', size: 120 }), { kind: 'needs_sniff' });
+    const utf8Multi = Buffer.from('字幕测试文本'.repeat(100), 'utf8');
+    const truncatedSample = utf8Multi.subarray(0, 10); // cuts mid-character (10 % 3 !== 0)
+    assert.deepEqual(
+      classifyQuickFile({ name: 'notes.custom', type: '', size: utf8Multi.length }, truncatedSample),
+      { kind: 'text' },
+    );
+    const binSample = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const fakeBin = classifyQuickFile({ name: 'mystery.dat', type: '', size: 128 }, binSample);
+    assert.equal(fakeBin.kind, 'error');
+    assert.equal(fakeBin.reason, 'unsupported_format');
+
+    // Quick image MIME normalization and size boundary
+    assert.deepEqual(
+      classifyQuickFile({ name: 'shot.jpg', type: '', size: QUICK_MAX_IMAGE_BYTES }),
+      { kind: 'image', mimeType: 'image/jpeg' },
+    );
+    assert.deepEqual(
+      classifyQuickFile({ name: 'shot.jpg', type: 'image/jpg', size: 1024 }),
+      { kind: 'image', mimeType: 'image/jpeg' },
+    );
+    const overImg = classifyQuickFile({ name: 'big.webp', type: 'image/webp', size: QUICK_MAX_IMAGE_BYTES + 1 });
+    assert.equal(overImg.kind, 'error');
+    assert.equal(overImg.reason, 'image_too_large');
+    const pdfQuick = classifyQuickFile({ name: 'doc.pdf', type: 'application/pdf', size: 1024 });
+    assert.equal(pdfQuick.kind, 'error');
+    assert.equal(pdfQuick.reason, 'unsupported_format');
+
+    // Windows Excel .csv MIME quirk & .ods batch support
+    assert.equal(resolveBatchMediaKind('tickets.csv', 'application/vnd.ms-excel'), null);
+    assert.equal(resolveEffectiveMimeType('tickets.csv', 'application/vnd.ms-excel', true), 'text/csv');
+    assert.equal(resolveBatchMediaKind('sheet.ods', ''), 'excel');
+    assert.equal(resolveEffectiveMimeType('sheet.ods', '', false), 'application/vnd.oasis.opendocument.spreadsheet');
+
+    // Server /api/quick accepts 85 KB .ass text and rejects > 1 MB text
+    const assText = `[Script Info]\nTitle: Demo\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello\\N你好`;
+    const ass85kb = `${assText}\n${'Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Line\n'.repeat(1550)}`;
+    assert.ok(Buffer.byteLength(ass85kb, 'utf8') > 80 * 1024 && Buffer.byteLength(ass85kb, 'utf8') < 100 * 1024);
+    const okQuickAss = await call('quick', { template, mode: 'mock', text: ass85kb });
+    assert.equal(okQuickAss.status, 201);
+    const overQuick = await call('quick', { template, mode: 'mock', text: 'a'.repeat(QUICK_MAX_TEXT_BYTES + 1) });
+    assert.equal(overQuick.status, 400);
+    assert.match(((await overQuick.json()) as { error: string }).error, /1 MB/);
+
+    console.log('46. Checking question key collision, XLSX long-cell/duplicate-column export, settings/rule/URL guards...');
+    // Duplicate long keys must not infinite-loop in compileQuestions
+    const longKey = 'a'.repeat(62);
+    const collidingRules = [0, 1, 2].map((i) => ({
+      id: `r_col_${i}`,
+      workspaceId: batch.id,
+      key: longKey,
+      name: '同名规则',
+      questionType: 'noul' as const,
+      instructions: `规则 ${i}`,
+      examples: [],
+      enabled: true,
+      version: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }));
+    const compiledCol = compileQuestions(collidingRules);
+    assert.equal(Object.keys(compiledCol.questions).length, 3);
+    assert.ok(Object.keys(compiledCol.questions).every((k) => k.length <= 64));
+
+    // XLSX export must safely truncate >32767-char cells and keep duplicate-named rule columns distinct
+    const longItem = {
+      id: 'it_long',
+      workspaceId: batch.id,
+      rawSourceId: 'raw_long',
+      sourceKind: 'file' as const,
+      sourcePath: 'long.ass',
+      mimeType: 'text/plain',
+      title: '长文档',
+      primaryText: '长'.repeat(40000),
+      fields: {},
+      attachments: [],
+      contentHash: 'h_long',
+      itemOrder: 1,
+      status: 'done' as const,
+      lastError: '',
+      createdAt: new Date().toISOString(),
+    };
+    const xlsxBuf = exportAsXlsx({
+      items: [longItem],
+      rules: collidingRules.slice(0, 2),
+      results: [
+        {
+          id: 'res_long',
+          workspaceId: batch.id,
+          itemId: longItem.id,
+          ruleId: collidingRules[0].id,
+          ruleVersion: 1,
+          questionType: 'noul',
+          noulProb: 0.9,
+          confidence: 0.9,
+          verdictLabel: '是 (90%)',
+          model: 'mock',
+          inputTokens: 10,
+          isTrial: false,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      reviews: [
+        {
+          id: 'rev_long',
+          workspaceId: batch.id,
+          itemId: longItem.id,
+          ruleId: collidingRules[0].id,
+          overrideVerdict: '改'.repeat(40000),
+          status: 'overridden',
+          note: '',
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    const parsedXlsx = XLSX.read(xlsxBuf, { type: 'buffer' });
+    const detailRows = XLSX.utils.sheet_to_json<Record<string, string>>(parsedXlsx.Sheets['处理结果明细']);
+    assert.ok(detailRows[0]['正文内容'].length <= 32767);
+    assert.ok('同名规则（最终结论）' in detailRows[0]);
+    assert.ok('同名规则 #2（最终结论）' in detailRows[0]);
+    const summaryRows = XLSX.utils.sheet_to_json<Record<string, string>>(parsedXlsx.Sheets['规则结论统计']);
+    assert.ok(summaryRows[0]['结论项'].length <= 32767);
+    assert.ok(summaryRows.some((r) => r['规则名称'] === '同名规则 #2'));
+
+    // Batch media allowlist rejects unsupported image MIME types (BMP/HEIC/TIFF/SVG)
+    for (const [fname, mime] of [
+      ['a.bmp', 'image/bmp'],
+      ['b.heic', 'image/heic'],
+      ['c.tiff', 'image/tiff'],
+      ['d.svg', 'image/svg+xml'],
+    ]) {
+      assert.equal(resolveBatchMediaKind(fname, mime), null);
+    }
+    assert.equal(resolveBatchMediaKind('ok.webp', 'image/webp'), 'image');
+
+    // POST /api/workspaces/:id/export handles filtered itemIds in body and RFC 5987 UTF-8 filename
+    const postExport = await call(`workspaces/${batch.id}/export`, { format: 'json', itemIds: [] });
+    assert.equal(postExport.status, 200);
+    assert.match(postExport.headers.get('content-disposition') || '', /filename\*=UTF-8''/);
+    assert.equal(((await postExport.json()) as { count: number }).count, 0);
+
+    // Settings numeric sanitization prevents 0/NaN from corrupting persisted quotas
+    const beforeSettings = await (await call('settings')).json() as { rpm: number; rpd: number; concurrency: number; lowConfidenceThreshold: number };
+    const afterBadSettings = await (await call('settings', {
+      rpm: 0,
+      tpm: 10,
+      rpd: -5,
+      concurrency: 99,
+      lowConfidenceThreshold: 2,
+    }, 'PUT')).json() as { rpm: number; tpm: number; rpd: number; concurrency: number; lowConfidenceThreshold: number };
+    assert.equal(afterBadSettings.rpm, beforeSettings.rpm);
+    assert.equal(afterBadSettings.rpd, beforeSettings.rpd);
+    assert.equal(afterBadSettings.concurrency, 6);
+    assert.equal(afterBadSettings.lowConfidenceThreshold, beforeSettings.lowConfidenceThreshold);
+
+    // Server rule validation rejects invalid choice/noul rules (including string/array choiceCriteria) & POST /api/schemes
+    const badChoiceRule = await call(`workspaces/${batch.id}/rules`, {
+      key: 'bad_choice',
+      name: '单选项分类',
+      questionType: 'choice',
+      instructions: '分类',
+      choiceCriteria: { only_one: '只有一个' },
+      examples: [],
+      enabled: true,
+    });
+    assert.equal(badChoiceRule.status, 400);
+    const stringChoiceRule = await call(`workspaces/${batch.id}/rules`, {
+      key: 'str_choice',
+      name: '字符串分类',
+      questionType: 'choice',
+      instructions: '分类',
+      choiceCriteria: 'ab',
+      examples: [],
+      enabled: true,
+    });
+    assert.equal(stringChoiceRule.status, 400);
+    const badThresholdRule = await call(`workspaces/${batch.id}/rules`, {
+      key: 'bad_thresh',
+      name: '非法阈值',
+      questionType: 'noul',
+      instructions: '判断是否',
+      noulThreshold: 1.5,
+      examples: [],
+      enabled: true,
+    });
+    assert.equal(badThresholdRule.status, 400);
+    assert.equal((await call('schemes', { name: '空模板', rules: [] })).status, 400);
+    assert.equal(
+      (await call('schemes', {
+        name: '坏规则模板',
+        rules: [{ key: 'bad', name: '坏分类', questionType: 'choice', instructions: '分类', choiceCriteria: 'xy', examples: [], enabled: true }],
+      })).status,
+      400,
+    );
+
+    // LocalDecisionAdapter rejects malformed URL with clear message
+    await assert.rejects(
+      () => new LocalDecisionAdapter({ endpoint: 'localhost:8080/v1/decisions' }).evaluate({
+        model: 'local',
+        input: 'hi',
+        questions: { q: { type: 'noul', instructions: 'test' } },
+      }),
+      /http:\/\/ 或 https:\/\//,
+    );
   } finally {
     server.close();
     local.flush();
   }
+
+  // UTF-16 LE BOM .ass subtitle decoding & localScanner .ass/.ods scanning
+  const assText = `[Script Info]\nTitle: Demo\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello\\N你好`;
+  const utf16LeAss = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(assText, 'utf16le')]);
+  const decodedAss = decodeTextBuffer(utf16LeAss);
+  assert.equal(decodedAss.isText, true);
+  assert.equal(decodedAss.text, assText);
+  assert.equal(decodeTextBuffer(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00])).isText, false);
+
+  const scanDir = path.join(tmpDir, 'scan-limits');
+  fs.mkdirSync(scanDir, { recursive: true });
+  fs.writeFileSync(path.join(scanDir, 'utf16.ass'), utf16LeAss);
+  const wbOds = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wbOds, XLSX.utils.json_to_sheet([{ id: '1', note: 'ODS row' }]), 'Sheet1');
+  XLSX.writeFile(wbOds, path.join(scanDir, 'table.ods'), { bookType: 'ods' });
+  const scannedLimits = scanLocalPath(scanDir);
+  assert.equal(scannedLimits.files.length, 2);
+  const scannedAss = scannedLimits.files.find((f) => f.name === 'utf16.ass')!;
+  assert.ok(scannedAss.content.includes('Dialogue: 0,0:00:01.00'));
+  const scannedOds = scannedLimits.files.find((f) => f.name === 'table.ods')!;
+  const extractedOds = await preprocessRawFiles([scannedOds]);
+  assert.ok(extractedOds[0].content.includes('ODS row'));
+
+  // Pasted .ass with >45 header lines must still be detected by subtitleParser
+  const longHeaderAss = [
+    '[Script Info]',
+    ...Array.from({ length: 48 }, (_, i) => `; comment line ${i + 1}`),
+    '[Events]',
+    'Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Check this\\N检查这里',
+  ].join('\n');
+  const pastedAssPreview = previewParse(
+    [{ name: '粘贴的原始内容.txt', mimeType: 'text/plain', content: longHeaderAss, kind: 'paste' }],
+    'auto',
+  );
+  assert.equal(pastedAssPreview.detectedStructure, 'subtitle_entries');
+  assert.equal(pastedAssPreview.totalItems, 1);
   db.flush();
   fs.rmSync(tmpDir, { recursive: true, force: true });
   console.log('ALL SYNTHETIC ACCEPTANCE CHECKS PASSED!');

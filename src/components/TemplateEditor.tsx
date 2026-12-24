@@ -3,6 +3,13 @@ import { Plus, Trash2, X } from 'lucide-react';
 import { answers, exampleLabel } from '../../shared/learning';
 import { question, type Rule, type Template } from '../../shared/quick';
 
+function randomKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return 'q_' + crypto.randomUUID().slice(0, 8);
+  }
+  return 'q_' + Math.random().toString(36).slice(2, 10);
+}
+
 function optionsText(rule: Rule) {
   if (rule.questionType === 'score') return rule.scoreCriteria?.join('\n') ?? '';
   return Object.entries(rule.choiceCriteria ?? {}).map(([key, desc]) =>
@@ -17,7 +24,13 @@ export function TemplateEditor({ initial, onSave, close }: {
   const dialog = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState(initial.name);
   const [description, setDescription] = useState(initial.description);
-  const [rows, setRows] = useState(initial.rules.map(rule => ({ rule, options: optionsText(rule) })));
+  const [rows, setRows] = useState(
+    initial.rules.map(rule => ({
+      rule,
+      options: optionsText(rule),
+      threshold: String(rule.noulThreshold ?? 0.5),
+    })),
+  );
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   useEffect(() => { dialog.current?.showModal(); }, []);
@@ -26,7 +39,7 @@ export function TemplateEditor({ initial, onSave, close }: {
       setSaving(true);
       if (!name.trim() || !rows.some(row => row.rule.enabled)) throw new Error('请填写模板名称并启用至少一个问题。');
       const keys = new Set<string>();
-      const rules = rows.map(({ rule, options }, index) => {
+      const rules = rows.map(({ rule, options, threshold }, index) => {
         const lines = options.split('\n').map(line => line.trim()).filter(Boolean);
         const categories = Object.fromEntries(lines.map(line => {
           const [label, ...rest] = line.split(/[：:]/);
@@ -36,12 +49,26 @@ export function TemplateEditor({ initial, onSave, close }: {
         if (rule.questionType === 'choice' && (Object.keys(categories).length < 2 ||
           Object.keys(categories).length !== lines.length || '' in categories)) throw new Error('请填写至少两个不同的分类。');
         if (rule.questionType === 'score' && lines.length < 2) throw new Error('请填写至少两个评分等级。');
+        let parsedThreshold = rule.noulThreshold;
+        if (rule.questionType === 'noul') {
+          const trimmed = threshold.trim();
+          if (trimmed === '') {
+            parsedThreshold = 0.5;
+          } else {
+            const num = Number(trimmed);
+            if (!Number.isFinite(num) || num < 0 || num > 1) {
+              throw new Error('问题 ' + (index + 1) + ' 的概率阈值须在 0 到 1 之间。');
+            }
+            parsedThreshold = num;
+          }
+        }
         let key = rule.key;
-        while (!key || keys.has(key)) key = 'q_' + crypto.randomUUID().slice(0, 8);
+        while (!key || keys.has(key)) key = randomKey();
         keys.add(key);
         const updated = {
           ...rule, name: rule.name.trim() || rule.instructions.trim().slice(0, 32),
           key,
+          noulThreshold: rule.questionType === 'noul' ? parsedThreshold : undefined,
           choiceCriteria: rule.questionType === 'choice' ? categories : undefined,
           scoreCriteria: rule.questionType === 'score' ? lines : undefined,
         };
@@ -53,7 +80,7 @@ export function TemplateEditor({ initial, onSave, close }: {
       await onSave({ ...initial, name: name.trim(), description: description.trim(), rules });
       close();
     } catch (e) {
-      setError(String(e));
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
     }
@@ -64,9 +91,9 @@ export function TemplateEditor({ initial, onSave, close }: {
         <button type="button" className="plain" aria-label="关闭" onClick={close}><X size={20}/></button></div>
       <label>模板名称<input className="input" required value={name} onChange={e => setName(e.target.value)} placeholder="例如，周报检查"/></label>
       <label>用途说明<input className="input" value={description} onChange={e => setDescription(e.target.value)} placeholder="可选"/></label>
-      {rows.map(({ rule, options }, i) => {
-        const update = (patch: Partial<Rule>, value = options) =>
-          setRows(rows.map((row, j) => j === i ? { rule: { ...rule, ...patch }, options: value } : row));
+      {rows.map(({ rule, options, threshold }, i) => {
+        const update = (patch: Partial<Rule>, value = options, nextThreshold = threshold) =>
+          setRows(rows.map((row, j) => j === i ? { rule: { ...rule, ...patch }, options: value, threshold: nextThreshold } : row));
         return <section key={i}>
           <div className="desk-line">
             <label><input type="checkbox" checked={rule.enabled} onChange={e => update({ enabled: e.target.checked })}/>问题 {i + 1}</label>
@@ -84,8 +111,8 @@ export function TemplateEditor({ initial, onSave, close }: {
           {rule.questionType !== 'noul' && <label>{rule.questionType === 'choice' ? '每行一个分类，可写成「标签：说明」' : '从低到高，每行一个等级，从 0 分开始'}
             <textarea className="textarea" required value={options} onChange={e => update({}, e.target.value)}/></label>}
           {rule.questionType === 'noul' && <label>判为“是”的概率阈值
-            <input className="input" type="number" min="0" max="1" step="any" value={rule.noulThreshold ?? 0.5}
-              onChange={e => update({ noulThreshold: Number(e.target.value) })}/></label>}
+            <input className="input" type="number" min="0" max="1" step="any" value={threshold}
+              onChange={e => update({}, options, e.target.value)}/></label>}
           {rule.noulCriteria && rule.questionType === 'noul' && (['true_description', 'false_description'] as const).map(key =>
             <input key={key} aria-label={key} className="input" value={rule.noulCriteria![key]}
               onChange={e => update({ noulCriteria: { ...rule.noulCriteria!, [key]: e.target.value } })}/>)}
@@ -103,7 +130,7 @@ export function TemplateEditor({ initial, onSave, close }: {
       })}
       {error && <p role="alert">{error}</p>}
       <div className="desk-line">
-        <button type="button" className="btn" onClick={() => setRows([...rows, { rule: { ...question(''), key: 'q_' + crypto.randomUUID().slice(0, 8) }, options: '' }])}><Plus size={16}/>添加问题</button>
+        <button type="button" className="btn" onClick={() => setRows([...rows, { rule: { ...question(''), key: randomKey() }, options: '', threshold: '0.5' }])}><Plus size={16}/>添加问题</button>
         <button className="btn btn-primary" disabled={saving}>保存模板</button>
       </div>
     </form>

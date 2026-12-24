@@ -24,6 +24,7 @@ import type {
   SplitMode,
 } from '../shared/types.js';
 import { inferProviderPresetKey } from '../shared/providerPresets.js';
+import { API_BODY_LIMIT_MB } from '../shared/inputLimits.js';
 import { WorkbenchDB } from './db.js';
 import { previewParse } from './parsers/index.js';
 import { preprocessRawFiles } from './parsers/documentExtractor.js';
@@ -51,7 +52,21 @@ export async function createApp(dbPath?: string) {
     next();
   });
   app.use(cors());
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: `${API_BODY_LIMIT_MB}mb` }));
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && typeof err === 'object' && ('type' in err || 'status' in err)) {
+      const e = err as { type?: string; status?: number };
+      if (e.type === 'entity.too.large' || e.status === 413) {
+        return res.status(413).json({
+          error: `请求内容超过 ${API_BODY_LIMIT_MB} MB 上限，请减少单次上传的文件数量或大小。`,
+        });
+      }
+      if (e.type === 'entity.parse.failed' || e.status === 400) {
+        return res.status(400).json({ error: '请求 JSON 格式无效。' });
+      }
+    }
+    return next(err);
+  });
 
   app.use('/api/backtests', backtestRouter(db));
   app.use('/api/quick', quickRouter(db));
@@ -207,9 +222,27 @@ export async function createApp(dbPath?: string) {
         ? incoming.localDecisionApiKey
         : current.localDecisionApiKey || '';
 
+    const clampInt = (val: unknown, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER) => {
+      const n = Number(val);
+      return Number.isFinite(n) && n >= min ? Math.min(max, Math.floor(n)) : fallback;
+    };
+    const clampFloat = (val: unknown, fallback: number, min: number, max: number) => {
+      const n = Number(val);
+      return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+    };
+
     return {
       ...current,
       ...incoming,
+      rpm: incoming.rpm !== undefined ? clampInt(incoming.rpm, current.rpm, 1) : current.rpm,
+      tpm: incoming.tpm !== undefined ? clampInt(incoming.tpm, current.tpm, 1000) : current.tpm,
+      rpd: incoming.rpd !== undefined ? clampInt(incoming.rpd, current.rpd, 1) : current.rpd,
+      concurrency:
+        incoming.concurrency !== undefined ? clampInt(incoming.concurrency, current.concurrency, 1, 6) : current.concurrency,
+      lowConfidenceThreshold:
+        incoming.lowConfidenceThreshold !== undefined
+          ? clampFloat(incoming.lowConfidenceThreshold, current.lowConfidenceThreshold, 0.5, 0.99)
+          : current.lowConfidenceThreshold,
       geminiApiKey: resolvedGeminiApiKey,
       localDecisionApiKey: resolvedLocalDecisionApiKey,
       refinerMode: nextMode,
@@ -456,16 +489,58 @@ export async function createApp(dbPath?: string) {
     next();
   });
 
+  const validateRuleFields = (
+    rule: Partial<DecisionRule>,
+    requireComplete: boolean,
+  ): string | null => {
+    if (requireComplete || rule.questionType !== undefined) {
+      if (rule.questionType !== 'noul' && rule.questionType !== 'choice' && rule.questionType !== 'score') {
+        return '请选择有效的判断类型（是非 / 分类 / 评分）。';
+      }
+    }
+    if (requireComplete || rule.instructions !== undefined) {
+      if (typeof rule.instructions !== 'string' || !rule.instructions.trim()) {
+        return '判断说明（instructions）不能为空。';
+      }
+    }
+    if (rule.noulThreshold !== undefined) {
+      if (typeof rule.noulThreshold !== 'number' || !Number.isFinite(rule.noulThreshold) || rule.noulThreshold < 0 || rule.noulThreshold > 1) {
+        return '是非判断阈值须为 0 至 1 之间的数字。';
+      }
+    }
+    if (rule.questionType === 'choice' || (rule.choiceCriteria !== undefined && rule.questionType !== 'noul' && rule.questionType !== 'score')) {
+      const cc = rule.choiceCriteria;
+      const isPlainObj = Boolean(cc && typeof cc === 'object' && !Array.isArray(cc));
+      const entries = isPlainObj ? Object.entries(cc as Record<string, unknown>).filter(([k]) => k.trim().length > 0) : [];
+      if (entries.length < 2) {
+        return `分类规则「${rule.name || '未命名'}」至少需要 2 个有效选项。`;
+      }
+    }
+    if (rule.questionType === 'score' || (rule.scoreCriteria !== undefined && rule.questionType !== 'noul' && rule.questionType !== 'choice')) {
+      if (rule.scoreCriteria !== undefined) {
+        const levels = Array.isArray(rule.scoreCriteria) ? rule.scoreCriteria.map((s) => String(s).trim()).filter(Boolean) : [];
+        if (levels.length < 2) {
+          return `评分规则「${rule.name || '未命名'}」至少需要 2 个评分等级。`;
+        }
+      }
+    }
+    return null;
+  };
+
   // --- Rules ---
   app.post('/api/workspaces/:id/rules', (req, res) => {
     const ws = db.getWorkspace(req.params.id);
     if (!ws) return res.status(404).json({ error: '工作区不存在' });
-    const body = req.body as Omit<DecisionRule, 'id' | 'workspaceId' | 'version' | 'createdAt' | 'updatedAt'>;
+    const body = (req.body || {}) as Omit<DecisionRule, 'id' | 'workspaceId' | 'version' | 'createdAt' | 'updatedAt'>;
+    const issue = validateRuleFields(body, true);
+    if (issue) return res.status(400).json({ error: issue });
     const rule = db.createRule(ws.id, body);
     return res.status(201).json(rule);
   });
 
   app.put('/api/rules/:ruleId', (req, res) => {
+    const issue = validateRuleFields((req.body || {}) as Partial<DecisionRule>, false);
+    if (issue) return res.status(400).json({ error: issue });
     const updated = db.updateRule(req.params.ruleId, req.body);
     if (!updated) return res.status(404).json({ error: '规则不存在' });
     return res.json(updated);
@@ -588,6 +663,13 @@ export async function createApp(dbPath?: string) {
     if (!ws) return res.status(404).json({ error: '工作区不存在' });
     if (db.isCandidateInput(req.body?.id, req.body?.rules)) return res.status(409).json({ error: '候选版本尚未上线。' });
     const scheme = req.body as Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>;
+    if (!Array.isArray(scheme.rules) || scheme.rules.length === 0) {
+      return res.status(400).json({ error: '方案中未包含有效规则。' });
+    }
+    for (const rule of scheme.rules) {
+      const issue = validateRuleFields(rule, true);
+      if (issue) return res.status(400).json({ error: issue });
+    }
     const replaceExisting = Boolean(req.body?.replaceExisting);
     if (replaceExisting) {
       for (const existing of db.listRules(ws.id)) {
@@ -691,14 +773,15 @@ export async function createApp(dbPath?: string) {
   });
 
   // --- Export ---
-  app.get('/api/workspaces/:id/export', (req, res) => {
-    const ws = db.getWorkspace(req.params.id);
+  const sendWorkspaceExport = (
+    workspaceId: string,
+    formatRaw: string,
+    filterIds: Set<string> | null,
+    res: express.Response,
+  ) => {
+    const ws = db.getWorkspace(workspaceId);
     if (!ws) return res.status(404).json({ error: '工作区不存在' });
-    const format = String(req.query.format || 'csv').toLowerCase();
-    const itemIdsParam = String(req.query.itemIds || '').trim();
-    const filterIds = req.query.itemIds !== undefined
-      ? new Set(itemIdsParam.split(',').map((s) => s.trim()).filter(Boolean))
-      : null;
+    const format = formatRaw.toLowerCase();
 
     const allItems = db.listMaterialItems(ws.id);
     const items = filterIds ? allItems.filter((it) => filterIds.has(it.id)) : allItems;
@@ -710,28 +793,51 @@ export async function createApp(dbPath?: string) {
       reviews: db.listHumanReviews(ws.id).filter((r) => allowedIds.has(r.itemId)),
     };
     const safeName = ws.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'decision-desk';
+    const setAttachment = (ext: string) => {
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="decision-desk.${ext}"; filename*=UTF-8''${encodeURIComponent(safeName)}.${ext}`,
+      );
+    };
 
     if (format === 'xlsx' || format === 'excel') {
       res.setHeader(
         'Content-Type',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       );
-      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeName)}.xlsx"`);
+      setAttachment('xlsx');
       return res.send(exportAsXlsx(bundle));
     }
     if (format === 'json') {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeName)}.json"`);
+      setAttachment('json');
       return res.send(exportAsJson(bundle));
     }
     if (format === 'md' || format === 'markdown') {
       res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeName)}.md"`);
+      setAttachment('md');
       return res.send(exportAsMarkdown(bundle, ws.name));
     }
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeName)}.csv"`);
+    setAttachment('csv');
     return res.send(exportAsCsv(bundle));
+  };
+
+  app.get('/api/workspaces/:id/export', (req, res) => {
+    const format = String(req.query.format || 'csv');
+    const itemIdsParam = String(req.query.itemIds || '').trim();
+    const filterIds = req.query.itemIds !== undefined
+      ? new Set(itemIdsParam.split(',').map((s) => s.trim()).filter(Boolean))
+      : null;
+    return sendWorkspaceExport(req.params.id, format, filterIds, res);
+  });
+
+  app.post('/api/workspaces/:id/export', (req, res) => {
+    const format = String(req.body?.format || 'csv');
+    const filterIds = Array.isArray(req.body?.itemIds)
+      ? new Set((req.body.itemIds as unknown[]).map((s) => String(s).trim()).filter(Boolean))
+      : null;
+    return sendWorkspaceExport(req.params.id, format, filterIds, res);
   });
 
   // --- Reusable Schemes ---
@@ -860,12 +966,20 @@ export async function createApp(dbPath?: string) {
     if (previous && req.body.updatedAt && previous.updatedAt !== req.body.updatedAt) {
       return res.status(409).json({ error: '模板已更新，请刷新后重试。' });
     }
+    const rules = Array.isArray(req.body?.rules) ? req.body.rules : [];
+    if (rules.length === 0) {
+      return res.status(400).json({ error: '模板至少需要包含 1 条有效规则。' });
+    }
+    for (const rule of rules) {
+      const issue = validateRuleFields((rule || {}) as Partial<DecisionRule>, true);
+      if (issue) return res.status(400).json({ error: issue });
+    }
     const scheme = db.saveScheme({
       name: String(req.body?.name || '未命名方案'),
       description: String(req.body?.description || ''),
       category: String(req.body?.category || '通用'),
       selectedFields: Array.isArray(req.body?.selectedFields) ? req.body.selectedFields : [],
-      rules: Array.isArray(req.body?.rules) ? req.body.rules : [],
+      rules,
     }, previous);
     res.status(201).json(scheme);
   });
@@ -873,6 +987,18 @@ export async function createApp(dbPath?: string) {
   app.delete('/api/schemes/:id', (req, res) => {
     db.deleteScheme(req.params.id);
     res.json({ ok: true });
+  });
+
+  // Ensure API routes always return structured JSON errors instead of Express HTML stack traces.
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status =
+      err && typeof err === 'object' && 'status' in err && typeof (err as { status: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message = err instanceof Error ? err.message : '服务端处理失败，请重试。';
+    if (!res.headersSent) {
+      res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+    }
   });
 
   // Serve built frontend if dist/ exists

@@ -307,7 +307,49 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
     switchToProvider(targetOpenAiKey);
   };
 
+  const validateForm = (): string | null => {
+    if (!Number.isFinite(form.concurrency) || form.concurrency < 1 || form.concurrency > 6) {
+      return '并发数须在 1 至 6 之间。';
+    }
+    if (
+      !Number.isFinite(form.lowConfidenceThreshold) ||
+      form.lowConfidenceThreshold < 0.5 ||
+      form.lowConfidenceThreshold > 0.99
+    ) {
+      return '低置信度复核阈值须在 0.5 至 0.99 之间。';
+    }
+    if (!Number.isFinite(form.rpm) || form.rpm < 1) return 'RPM 上限须为不小于 1 的数字。';
+    if (!Number.isFinite(form.tpm) || form.tpm < 1000) return 'TPM 上限须为不小于 1000 的数字。';
+    if (!Number.isFinite(form.rpd) || form.rpd < 1) return '每日 RPD 上限须为不小于 1 的数字。';
+    const checkHttpUrl = (raw: string | undefined, label: string) => {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) return null;
+      try {
+        const u = new URL(trimmed);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error();
+        return null;
+      } catch {
+        return `${label}格式无效，请填写以 http:// 或 https:// 开头的完整地址。`;
+      }
+    };
+    if (form.adapterMode === 'local') {
+      const urlErr = checkHttpUrl(form.localDecisionUrl, '本地判断接口地址');
+      if (urlErr) return urlErr;
+    }
+    if (form.refinerMode === 'openai_compat') {
+      const urlErr = checkHttpUrl(form.refinerUrl, '规则细化接口地址');
+      if (urlErr) return urlErr;
+    }
+    return null;
+  };
+
   const handleSave = async () => {
+    const issue = validateForm();
+    if (issue) {
+      setTestOk(false);
+      setTestMsg(issue);
+      return;
+    }
     setSaving(true);
     setTestMsg('');
     try {
@@ -358,6 +400,9 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
     if (!file) return;
     setTestMsg('');
     try {
+      if (file.size > 2 * 1024 * 1024) {
+        throw new Error('配置文件不能超过 2 MB');
+      }
       const parsedJson = JSON.parse(await file.text());
       const imported = await api.importRefinerSettings(parsedJson);
       const targetKey =

@@ -22,13 +22,14 @@ function stripSubtitleMarkup(text: string): string {
 
 export function isSubtitleContent(file: RawInputFile): boolean {
   if (file.base64Data || file.mimeType === 'application/pdf') return false;
-  const text = (file.content || '').trim();
+  const text = (file.content || '').replace(/^\uFEFF/, '').trim();
   if (!text) return false;
   const lines = text.split(/\r?\n/, 40).map((line) => line.trim());
   const candidate = SUBTITLE_EXT_RE.test(file.name) || /^WEBVTT\b/i.test(text) ||
+    /^\[Script Info\]/im.test(text) ||
     SRT_VTT_TIME_RE.test(lines[0]) || (/^\d+$/.test(lines[0]) && SRT_VTT_TIME_RE.test(lines[1])) ||
     lines.filter((line) => SRT_VTT_TIME_RE.test(line)).length >= 2 ||
-    lines.some((line) => ASS_DIALOGUE_RE.test(line));
+    /^Dialogue:\s*[^,\n]*,/m.test(text);
   return candidate && parseSubtitleCues(text).length > 0;
 }
 

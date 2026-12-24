@@ -155,6 +155,9 @@ export const StepRules: React.FC<Props> = ({
         enabled: true,
       };
       if (questionType === 'noul') {
+        if (!Number.isFinite(noulThreshold) || noulThreshold < 0 || noulThreshold > 1) {
+          throw new Error('是非判断阈值须为 0 至 1 之间的数字。');
+        }
         payload.noulThreshold = noulThreshold;
         if (trueDesc.trim() || falseDesc.trim()) {
           payload.noulCriteria = { true_description: trueDesc.trim(), false_description: falseDesc.trim() };
@@ -168,14 +171,21 @@ export const StepRules: React.FC<Props> = ({
           .forEach((line, idx) => {
             const [k, ...rest] = line.split(/[:：]/);
             const cleanKey = (k || `opt_${idx + 1}`).trim();
-            map[cleanKey] = rest.join(':').trim();
+            if (cleanKey) map[cleanKey] = rest.join(':').trim() || cleanKey;
           });
+        if (Object.keys(map).length < 2) {
+          throw new Error('分类规则至少需要 2 个不同的有效选项（每行一个）。');
+        }
         payload.choiceCriteria = map;
       } else {
-        payload.scoreCriteria = scoreLines
+        const levels = scoreLines
           .split('\n')
           .map((l) => l.trim())
           .filter(Boolean);
+        if (levels.length < 2) {
+          throw new Error('评分规则至少需要 2 个评分等级（每行一个）。');
+        }
+        payload.scoreCriteria = levels;
       }
 
       await api.createRule(workspaceId, payload);
@@ -206,6 +216,9 @@ export const StepRules: React.FC<Props> = ({
     setMsg('');
     setErrMsg('');
     try {
+      if (rule.questionType === 'noul' && (!Number.isFinite(editThreshold) || editThreshold < 0 || editThreshold > 1)) {
+        throw new Error('是非判断阈值须为 0 至 1 之间的数字。');
+      }
       await api.updateRule(rule.id, {
         name: editName.trim() || rule.name,
         instructions: editInstructions.trim() || rule.instructions,
@@ -260,7 +273,7 @@ export const StepRules: React.FC<Props> = ({
     a.href = url;
     a.download = `decision-desk-scheme-${Date.now()}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setMsg('已导出方案 JSON 文件，可在其他工作区导入复用。');
   };
 
@@ -271,9 +284,12 @@ export const StepRules: React.FC<Props> = ({
     setMsg('');
     setErrMsg('');
     try {
+      if (file.size > 5 * 1024 * 1024) {
+        throw new Error('方案 JSON 文件不能超过 5 MB');
+      }
       const text = await file.text();
-      const parsed = JSON.parse(text) as Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>;
-      if (!Array.isArray(parsed.rules) || parsed.rules.length === 0) {
+      const parsed = JSON.parse(text) as Partial<Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>> | null;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.rules) || parsed.rules.length === 0) {
         throw new Error('JSON 文件中未找到有效的 rules 数组');
       }
       await api.applyScheme(workspaceId, {

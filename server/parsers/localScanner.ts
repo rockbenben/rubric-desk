@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RawInputFile } from '../../shared/types.js';
+import {
+  BATCH_BINARY_EXTS,
+  BATCH_MAX_FILE_BYTES,
+  decodeTextBuffer,
+  MIME_MAP,
+  TEXT_EXTS,
+} from '../../shared/inputLimits.js';
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -14,58 +21,6 @@ const IGNORED_DIRS = new Set([
   '.idea',
   '.vscode',
 ]);
-
-const TEXT_EXTS = new Set([
-  '.txt',
-  '.md',
-  '.markdown',
-  '.csv',
-  '.tsv',
-  '.json',
-  '.jsonl',
-  '.srt',
-  '.vtt',
-  '.ass',
-  '.ssa',
-  '.log',
-  '.xml',
-  '.html',
-  '.htm',
-  '.yml',
-  '.yaml',
-  '.ini',
-  '.conf',
-  '.js',
-  '.ts',
-  '.tsx',
-  '.jsx',
-  '.py',
-]);
-
-const MIME_MAP: Record<string, string> = {
-  '.txt': 'text/plain',
-  '.md': 'text/markdown',
-  '.markdown': 'text/markdown',
-  '.csv': 'text/csv',
-  '.tsv': 'text/tab-separated-values',
-  '.json': 'application/json',
-  '.jsonl': 'application/json',
-  '.srt': 'text/plain',
-  '.vtt': 'text/vtt',
-  '.ass': 'text/plain',
-  '.ssa': 'text/plain',
-  '.pdf': 'application/pdf',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.xls': 'application/vnd.ms-excel',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-};
-
-const BINARY_SUPPORTED_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.xls', '.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
 export interface LocalScanResult {
   rootPath: string;
@@ -84,7 +39,7 @@ export function scanLocalPath(
   }
 
   const maxFiles = Math.max(1, Math.min(500, opts?.maxFiles ?? 200));
-  const maxBytes = Math.max(1, opts?.maxFileSizeMb ?? 20) * 1024 * 1024;
+  const maxBytes = opts?.maxFileSizeMb !== undefined ? Math.max(1, opts.maxFileSizeMb) * 1024 * 1024 : BATCH_MAX_FILE_BYTES;
   const files: RawInputFile[] = [];
   let skippedCount = 0;
   let truncated = false;
@@ -104,19 +59,23 @@ export function scanLocalPath(
     const mimeType = MIME_MAP[ext] || (TEXT_EXTS.has(ext) ? 'text/plain' : 'application/octet-stream');
 
     if (TEXT_EXTS.has(ext)) {
-      const content = fs.readFileSync(fullPath, 'utf8');
+      const decoded = decodeTextBuffer(fs.readFileSync(fullPath));
+      if (!decoded.isText) {
+        skippedCount += 1;
+        return;
+      }
       files.push({
         name,
         relativePath: relPath,
         mimeType,
-        content,
+        content: decoded.text,
         size: fstat.size,
         kind,
       });
       return;
     }
 
-    if (BINARY_SUPPORTED_EXTS.has(ext)) {
+    if (BATCH_BINARY_EXTS.has(ext)) {
       const buf = fs.readFileSync(fullPath);
       files.push({
         name,

@@ -1,6 +1,24 @@
 import * as XLSX from 'xlsx';
 import type { DecisionResult, DecisionRule, HumanReview, MaterialItem } from '../../shared/types.js';
 
+const XLSX_MAX_CELL_CHARS = 32767;
+const XLSX_TRUNCATED_SUFFIX = '\n…（内容超过 Excel 单元格 32767 字符上限已截断，完整正文请导出 CSV 或 JSON）';
+
+function xlsxCellText(value: string): string {
+  if (value.length <= XLSX_MAX_CELL_CHARS) return value;
+  return value.slice(0, XLSX_MAX_CELL_CHARS - XLSX_TRUNCATED_SUFFIX.length) + XLSX_TRUNCATED_SUFFIX;
+}
+
+function uniqueRuleLabels(rules: DecisionRule[]): string[] {
+  const seen = new Map<string, number>();
+  return rules.map((rule) => {
+    const base = rule.name || rule.key || '规则';
+    const count = (seen.get(base) || 0) + 1;
+    seen.set(base, count);
+    return count === 1 ? base : `${base} #${count}`;
+  });
+}
+
 function csvEscape(value: string): string {
   if (/[",\r\n]/.test(value)) {
     return `"${value.replace(/"/g, '""')}"`;
@@ -62,32 +80,35 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
   for (const rev of reviews) reviewMap.set(`${rev.itemId}:${rev.ruleId}`, rev);
 
   // Sheet 1: Detailed results
+  const ruleLabels = uniqueRuleLabels(rules);
   const detailRows: Record<string, string | number>[] = items.map((item) => {
     const row: Record<string, string | number> = {
       条目ID: item.id,
-      标题: item.title,
-      来源路径: item.sourcePath,
+      标题: xlsxCellText(item.title),
+      来源路径: xlsxCellText(item.sourcePath),
       状态: item.status,
-      正文内容: item.primaryText,
+      正文内容: xlsxCellText(item.primaryText),
     };
-    for (const rule of rules) {
+    rules.forEach((rule, idx) => {
+      const label = ruleLabels[idx];
       const res = resultMap.get(`${item.id}:${rule.id}`);
       const rev = reviewMap.get(`${item.id}:${rule.id}`);
       const aiVerdict = res ? res.verdictLabel : '';
       const finalVerdict =
         rev && rev.status === 'overridden' && rev.overrideVerdict ? rev.overrideVerdict : aiVerdict;
-      row[`${rule.name}（最终结论）`] = finalVerdict;
-      row[`${rule.name}（AI判定）`] = aiVerdict;
-      row[`${rule.name}（置信度）`] = res ? `${Math.round(res.confidence * 100)}%` : '';
-      row[`${rule.name}（人工复核）`] = rev ? (rev.status === 'overridden' ? '已改判' : '已确认') : '未复核';
-      row[`${rule.name}（人工备注）`] = rev ? rev.note : '';
-    }
+      row[`${label}（最终结论）`] = xlsxCellText(finalVerdict);
+      row[`${label}（AI判定）`] = xlsxCellText(aiVerdict);
+      row[`${label}（置信度）`] = res ? `${Math.round(res.confidence * 100)}%` : '';
+      row[`${label}（人工复核）`] = rev ? (rev.status === 'overridden' ? '已改判' : '已确认') : '未复核';
+      row[`${label}（人工备注）`] = xlsxCellText(rev ? rev.note : '');
+    });
     return row;
   });
 
   // Sheet 2: Per-rule summary distribution
   const summaryRows: Record<string, string | number>[] = [];
-  for (const rule of rules) {
+  rules.forEach((rule, idx) => {
+    const ruleLabel = xlsxCellText(ruleLabels[idx]);
     const ruleResults = results.filter((r) => r.ruleId === rule.id);
     const counts = new Map<string, number>();
     let scoreSum = 0;
@@ -113,7 +134,7 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
     const avgScore = scoreCount > 0 ? Number((scoreSum / scoreCount).toFixed(2)) : '-';
     if (counts.size === 0) {
       summaryRows.push({
-        规则名称: rule.name,
+        规则名称: ruleLabel,
         判断类型: rule.questionType,
         已评条目数: 0,
         结论项: '暂无结果',
@@ -124,17 +145,17 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
     } else {
       for (const [label, count] of Array.from(counts.entries()).sort((a, b) => b[1] - a[1])) {
         summaryRows.push({
-          规则名称: rule.name,
+          规则名称: ruleLabel,
           判断类型: rule.questionType,
           已评条目数: ruleResults.length,
-          结论项: label,
+          结论项: xlsxCellText(label),
           数量: count,
           占比: `${Math.round((count / Math.max(1, ruleResults.length)) * 100)}%`,
           平均分: avgScore,
         });
       }
     }
-  }
+  });
 
   const wb = XLSX.utils.book_new();
   const detailSheet = XLSX.utils.json_to_sheet(
@@ -176,10 +197,15 @@ export function exportAsJson(bundle: ExportBundle): string {
 
   const records = items.map((item) => {
     const decisions: Record<string, unknown> = {};
+    const seenKeys = new Map<string, number>();
     for (const rule of rules) {
+      const baseKey = rule.key || rule.id;
+      const count = (seenKeys.get(baseKey) || 0) + 1;
+      seenKeys.set(baseKey, count);
+      const exportKey = count === 1 ? baseKey : `${baseKey}_${count}`;
       const res = resultMap.get(`${item.id}:${rule.id}`);
       const rev = reviewMap.get(`${item.id}:${rule.id}`);
-      decisions[rule.key] = {
+      decisions[exportKey] = {
         ruleName: rule.name,
         questionType: rule.questionType,
         aiVerdict: res?.verdictLabel ?? null,

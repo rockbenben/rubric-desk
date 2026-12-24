@@ -47,9 +47,12 @@ export function compileQuestions(rules: DecisionRule[]): {
   const usedKeys = new Set<string>();
 
   rules.forEach((rule, idx) => {
-    let qkey = makeSafeQuestionKey(rule, idx);
+    const baseKey = makeSafeQuestionKey(rule, idx);
+    let qkey = baseKey;
+    let suffix = 2;
     while (usedKeys.has(qkey)) {
-      qkey = `${qkey.slice(0, 58)}_${idx + 1}`;
+      const tail = `_${suffix++}`;
+      qkey = `${baseKey.slice(0, 64 - tail.length)}${tail}`;
     }
     usedKeys.add(qkey);
 

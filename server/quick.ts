@@ -7,6 +7,7 @@ import { createAdapter, resolveDecisionModel } from './engine/batchRunner.js';
 import { applyLocalPiiRedaction } from './engine/payloadBuilder.js';
 import { compileQuestions, normalizeAnswer } from './engine/questionBuilder.js';
 import { MAX_QUESTIONS_PER_BATCH } from './adapters/geminiDecision.js';
+import { QUICK_MAX_IMAGE_BYTES, QUICK_MAX_TEXT_BYTES } from '../shared/inputLimits.js';
 
 const redact = (text: string) =>
   applyLocalPiiRedaction(text, { maskEmail: true, maskPhone: true, maskIdCard: true }).text;
@@ -49,6 +50,9 @@ export function quickRouter(db: WorkbenchDB) {
         throw new Error('请先在设置中填写本地判断模型接口地址。');
       }
       if (typeof text !== 'string' || (!text.trim() && !image)) throw new Error('请输入文字或添加图片。');
+      if (Buffer.byteLength(text, 'utf8') > QUICK_MAX_TEXT_BYTES) {
+        throw new Error('文本内容不能超过 1 MB，大段材料请使用批量处理。');
+      }
       const input: ContentBlock[] = [];
       if (text.trim()) input.push({ type: 'text', text: redact(text) });
       if (image !== undefined) {
@@ -56,7 +60,7 @@ export function quickRouter(db: WorkbenchDB) {
           throw new Error('仅支持 PNG、JPEG、WebP 图片。');
         }
         const [header, data] = image.split(',');
-        if (Buffer.byteLength(data, 'base64') > 5 * 1024 * 1024) throw new Error('图片不能超过 5 MB。');
+        if (Buffer.byteLength(data, 'base64') > QUICK_MAX_IMAGE_BYTES) throw new Error('图片不能超过 5 MB。');
         input.push({ type: 'image', mime_type: header.slice(5, -7), data });
       }
       const templateVersion = db.sourceVersion(template.id, template.rules, template.updatedAt);

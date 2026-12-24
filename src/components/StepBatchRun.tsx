@@ -23,15 +23,23 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
   useEffect(() => {
     const es = new EventSource('/api/batch/events');
     es.addEventListener('state', (ev) => {
-      const next = JSON.parse((ev as MessageEvent).data) as BatchRunProgress;
-      setState(next);
-      if (next.status === 'idle') {
-        onRefresh();
+      try {
+        const next = JSON.parse((ev as MessageEvent).data) as BatchRunProgress;
+        setState(next);
+        if (next.status === 'idle') {
+          void onRefresh().catch((err) => setError(err instanceof Error ? err.message : String(err)));
+        }
+      } catch {
+        // ignore malformed event frames
       }
     });
     es.addEventListener('log', (ev) => {
-      const entry = JSON.parse((ev as MessageEvent).data) as LogEntry;
-      setLogs((prev) => [entry, ...prev].slice(0, 80));
+      try {
+        const entry = JSON.parse((ev as MessageEvent).data) as LogEntry;
+        setLogs((prev) => [entry, ...prev].slice(0, 80));
+      } catch {
+        // ignore malformed event frames
+      }
     });
     return () => es.close();
   }, [onRefresh]);
@@ -40,6 +48,15 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
     setError('');
     try {
       await api.startBatch(workspaceId, mode);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const runControl = async (action: () => Promise<unknown>) => {
+    setError('');
+    try {
+      await action();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -80,17 +97,17 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
             全部强制重跑
           </button>
           {isRunning && (
-            <button className="btn" onClick={() => api.pauseBatch()}>
+            <button className="btn" onClick={() => void runControl(() => api.pauseBatch())}>
               暂停
             </button>
           )}
           {isPaused && (
-            <button className="btn btn-primary" onClick={() => api.resumeBatch()}>
+            <button className="btn btn-primary" onClick={() => void runControl(() => api.resumeBatch())}>
               继续恢复
             </button>
           )}
           {isActive && (
-            <button className="btn btn-danger" onClick={() => api.stopBatch()}>
+            <button className="btn btn-danger" onClick={() => void runControl(() => api.stopBatch())}>
               停止
             </button>
           )}

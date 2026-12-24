@@ -49,21 +49,30 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
   }, [items, selectedItemId]);
 
   const loadPreview = async (itemId?: string) => {
-    const res = await api.getPayloadPreview(workspaceId, itemId || selectedItemId);
-    setPreview(res.preview);
+    try {
+      const res = await api.getPayloadPreview(workspaceId, itemId || selectedItemId);
+      setPreview(res.preview);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   useEffect(() => {
     if (items.length > 0) {
-      loadPreview(selectedItemId);
+      void loadPreview(selectedItemId);
     }
   }, [workspaceId, selectedItemId, items.length, rules.length]);
 
   const persistConfig = async (next: CloudFieldConfig) => {
     setConfig(next);
-    await api.updateCloudConfig(workspaceId, next);
-    await onUpdated();
-    await loadPreview(selectedItemId);
+    setError('');
+    try {
+      await api.updateCloudConfig(workspaceId, next);
+      await onUpdated();
+      await loadPreview(selectedItemId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const toggleField = (field: string) => {
@@ -86,12 +95,14 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
   };
 
   const handleRunTrial = async () => {
+    const clampedSize = Math.max(1, Math.min(10, Math.max(1, items.length), Math.floor(sampleSize) || 1));
+    setSampleSize(clampedSize);
     setRunning(true);
     setError('');
     setTrialInfo('');
     setFeedbackMsg('');
     try {
-      const out = await api.runTrial(workspaceId, undefined, sampleSize);
+      const out = await api.runTrial(workspaceId, undefined, clampedSize);
       setTrialInfo(`试运行完成：共评估 ${out.evaluatedItems} 条样本，输入消耗约 ${out.inputTokens} tokens（输出 0 tokens）。`);
       await onUpdated();
     } catch (err) {

@@ -267,7 +267,7 @@ export class GeminiDecisionAdapter implements DecisionModelAdapter {
       throw err;
     }
 
-    const data = JSON.parse(rawText) as {
+    let data: {
       answers?: Record<string, RawDecisionAnswer>;
       usage?: {
         total_input_tokens?: number;
@@ -275,6 +275,11 @@ export class GeminiDecisionAdapter implements DecisionModelAdapter {
         prompt_token_count?: number;
       };
     };
+    try {
+      data = JSON.parse(rawText) as typeof data;
+    } catch {
+      throw new Error(`Gemini Decisions API 返回了非 JSON 响应：${rawText.slice(0, 200)}`);
+    }
 
     const answers = data.answers ?? {};
     const inputTokens = Number(data.usage?.total_input_tokens ?? data.usage?.prompt_token_count ?? 0);

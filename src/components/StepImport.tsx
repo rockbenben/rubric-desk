@@ -1,5 +1,16 @@
 import React, { useRef, useState } from 'react';
 import type { MaterialItem, ParsePreviewResult, RawInputFile, RawSourceRecord, SplitMode } from '../../shared/types';
+import {
+  API_BODY_LIMIT_BYTES,
+  API_BODY_LIMIT_MB,
+  BATCH_MAX_FILE_BYTES,
+  decodeTextBuffer,
+  formatByteSize,
+  isKnownBinaryFile,
+  isKnownTextFile,
+  resolveBatchMediaKind,
+  resolveEffectiveMimeType,
+} from '../../shared/inputLimits';
 import subtitleSample from '../../samples/bilingual-subtitle-qa.srt?raw';
 import candidateSample from '../../samples/candidate-screening.jsonl?raw';
 import ticketSample from '../../samples/product-tickets.csv?raw';
@@ -58,34 +69,118 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
-async function readDroppedEntries(dataTransfer: DataTransfer): Promise<RawInputFile[]> {
-  const results: RawInputFile[] = [];
+interface SkippedFile {
+  name: string;
+  reason: string;
+}
 
-  const readFile = async (file: File, relPath: string, kind: 'file' | 'folder_entry') => {
-    const isText =
-      file.type.startsWith('text/') ||
-      /\.(txt|md|markdown|csv|tsv|json|jsonl|srt|vtt|ass|ssa|log|xml|html|yml|yaml|js|ts|py)$/i.test(file.name);
-    const isMedia = (file.type.startsWith('image/') || file.type === 'application/pdf' || /\.(docx|xlsx|xls|ods|pdf)$/i.test(file.name)) && file.size <= 20 * 1024 * 1024;
-    const base64Data = !isText && isMedia ? await fileToBase64(file) : undefined;
-    const content = isText
-      ? await file.text()
-      : `[${file.type.startsWith('image/') ? '图片' : file.type === 'application/pdf' ? 'PDF文档' : '二进制文件'}：${file.name}，大小：${Math.round(file.size / 1024)} KB]`;
-    results.push({
-      name: file.name,
-      relativePath: relPath || file.name,
-      mimeType: file.type || (isText ? 'text/plain' : 'application/octet-stream'),
-      content,
-      base64Data,
-      size: file.size,
-      kind,
-    });
+interface ReadFilesOutcome {
+  files: RawInputFile[];
+  skipped: SkippedFile[];
+}
+
+async function readBrowserFile(
+  file: File,
+  relPath: string,
+  kind: 'file' | 'folder_entry',
+): Promise<{ file: RawInputFile } | { skipped: SkippedFile }> {
+  if (file.size > BATCH_MAX_FILE_BYTES) {
+    return {
+      skipped: {
+        name: file.name,
+        reason: `超过 20 MB 单文件上限（当前 ${formatByteSize(file.size)}）`,
+      },
+    };
+  }
+
+  try {
+    const mediaKind = resolveBatchMediaKind(file.name, file.type);
+    if (mediaKind) {
+      const base64Data = await fileToBase64(file);
+      const mimeType = resolveEffectiveMimeType(file.name, file.type, false);
+      const label = mediaKind === 'image' ? '图片' : mediaKind === 'pdf' ? 'PDF文档' : '文档';
+      return {
+        file: {
+          name: file.name,
+          relativePath: relPath || file.name,
+          mimeType,
+          content: `[${label}：${file.name}，大小 ${formatByteSize(file.size)}]`,
+          base64Data,
+          size: file.size,
+          kind,
+        },
+      };
+    }
+
+    const knownText = isKnownTextFile(file.name, file.type);
+    if (knownText || !isKnownBinaryFile(file.name, file.type)) {
+      if (!knownText && file.size > 8192) {
+        const sample = new Uint8Array(await file.slice(0, 8192).arrayBuffer());
+        if (!decodeTextBuffer(sample, { partial: true }).isText) {
+          return {
+            skipped: {
+              name: file.name,
+              reason: '不支持的二进制格式',
+            },
+          };
+        }
+      }
+      const decoded = decodeTextBuffer(new Uint8Array(await file.arrayBuffer()));
+      if (decoded.isText) {
+        return {
+          file: {
+            name: file.name,
+            relativePath: relPath || file.name,
+            mimeType: resolveEffectiveMimeType(file.name, file.type, true),
+            content: decoded.text,
+            size: file.size,
+            kind,
+          },
+        };
+      }
+    }
+
+    return {
+      skipped: {
+        name: file.name,
+        reason: '不支持的文件格式',
+      },
+    };
+  } catch {
+    return {
+      skipped: {
+        name: file.name,
+        reason: '文件无法读取（可能被占用或无权限）',
+      },
+    };
+  }
+}
+
+function formatSkippedNotice(skipped: SkippedFile[]): string {
+  if (skipped.length === 0) return '';
+  const sample = skipped
+    .slice(0, 5)
+    .map((s) => `${s.name}（${s.reason}）`)
+    .join('、');
+  const more = skipped.length > 5 ? ` 等 ${skipped.length} 个文件` : '';
+  return `已跳过 ${skipped.length} 个文件：${sample}${more}`;
+}
+
+async function readDroppedEntries(dataTransfer: DataTransfer): Promise<ReadFilesOutcome> {
+  const files: RawInputFile[] = [];
+  const skipped: SkippedFile[] = [];
+
+  const pushFile = async (file: File, relPath: string, kind: 'file' | 'folder_entry') => {
+    const out = await readBrowserFile(file, relPath, kind);
+    if ('file' in out) files.push(out.file);
+    else skipped.push(out.skipped);
   };
 
   const traverseEntry = async (entry: FileSystemEntry, prefix = ''): Promise<void> => {
     if (entry.isFile) {
       const fileEntry = entry as FileSystemFileEntry;
       const file = await new Promise<File>((resolve, reject) => fileEntry.file(resolve, reject));
-      await readFile(file, prefix ? `${prefix}/${file.name}` : file.name, prefix ? 'folder_entry' : 'file');
+      await pushFile(file, prefix ? `${prefix}/${file.name}` : file.name, prefix ? 'folder_entry' : 'file');
     } else if (entry.isDirectory) {
       const dirEntry = entry as FileSystemDirectoryEntry;
       const reader = dirEntry.createReader();
@@ -114,13 +209,13 @@ async function readDroppedEntries(dataTransfer: DataTransfer): Promise<RawInputF
     .filter((entry): entry is FileSystemEntry => !!entry);
   if (entries.length) {
     for (const entry of entries) await traverseEntry(entry);
-    return results;
+    return { files, skipped };
   }
 
   for (const file of Array.from(dataTransfer.files || [])) {
-    await readFile(file, file.name, 'file');
+    await pushFile(file, file.name, 'file');
   }
-  return results;
+  return { files, skipped };
 }
 
 export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSources, onIngested, onNext }) => {
@@ -130,6 +225,7 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
   const [pasteText, setPasteText] = useState('');
   const [localPath, setLocalPath] = useState('');
   const [scanNote, setScanNote] = useState('');
+  const [skipNote, setSkipNote] = useState('');
   const [stagedFiles, setStagedFiles] = useState<RawInputFile[]>([]);
   const [splitMode, setSplitMode] = useState<SplitMode>('auto');
   const [preview, setPreview] = useState<ParsePreviewResult | null>(null);
@@ -150,6 +246,14 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
 
   const runPreview = async (files: RawInputFile[], mode: SplitMode) => {
     if (files !== stagedFiles) setScanNote('');
+    const payloadBytes = new TextEncoder().encode(JSON.stringify({ files, splitMode: mode })).length;
+    if (payloadBytes > API_BODY_LIMIT_BYTES) {
+      setPreview(null);
+      setError(
+        `本次上传总大小超过 ${API_BODY_LIMIT_MB} MB 上限（当前 ${formatByteSize(payloadBytes)}）。请分批上传，或使用下方「本地目录 / 文件路径只读直读」。`,
+      );
+      return;
+    }
     const request = beginPreview();
     try {
       const res = await api.previewParse(files, mode);
@@ -161,46 +265,56 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
     }
   };
 
-  const handleFilesSelected = async (fileList: FileList | null, isFolder: boolean) => {
-    if (!fileList || fileList.length === 0) return;
-    const rawFiles: RawInputFile[] = [];
-    for (const f of Array.from(fileList)) {
-      const isText =
-        f.type.startsWith('text/') ||
-        /\.(txt|md|markdown|csv|tsv|json|jsonl|srt|vtt|ass|ssa|log|xml|html|yml|yaml|js|ts|py)$/i.test(f.name);
-      const isMedia = (f.type.startsWith('image/') || f.type === 'application/pdf' || /\.(docx|xlsx|xls|ods|pdf)$/i.test(f.name)) && f.size <= 20 * 1024 * 1024;
-      const base64Data = !isText && isMedia ? await fileToBase64(f) : undefined;
-      const content = isText ? await f.text() : `[${f.type.startsWith('image/') ? '图片' : f.type === 'application/pdf' ? 'PDF文档' : '非文本文件'}：${f.name}，大小 ${Math.round(f.size / 1024)} KB]`;
-      const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
-      rawFiles.push({
-        name: f.name,
-        relativePath: rel,
-        mimeType: f.type || 'text/plain',
-        content,
-        base64Data,
-        size: f.size,
-        kind: isFolder ? 'folder_entry' : 'file',
-      });
+  const applyReadOutcome = async (outcome: ReadFilesOutcome) => {
+    const notice = formatSkippedNotice(outcome.skipped);
+    setSkipNote(notice);
+    if (outcome.files.length === 0) {
+      setStagedFiles([]);
+      setPreview(null);
+      setError(notice || '未检测到可支持的文件。支持单文件 ≤ 20 MB 的纯文本/字幕、DOCX/XLSX/ODS/PDF 与图片。');
+      return;
     }
-    setStagedFiles(rawFiles);
+    setStagedFiles(outcome.files);
     setSplitMode('auto');
-    await runPreview(rawFiles, 'auto');
+    await runPreview(outcome.files, 'auto');
+  };
+
+  const handleFilesSelected = async (selected: File[], isFolder: boolean) => {
+    if (selected.length === 0) return;
+    setError('');
+    try {
+      const files: RawInputFile[] = [];
+      const skipped: SkippedFile[] = [];
+      for (const f of selected) {
+        const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+        const out = await readBrowserFile(f, rel, isFolder ? 'folder_entry' : 'file');
+        if ('file' in out) files.push(out.file);
+        else skipped.push(out.skipped);
+      }
+      await applyReadOutcome({ files, skipped });
+    } catch (err) {
+      setError(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setDragging(false);
-    const files = await readDroppedEntries(e.dataTransfer);
-    if (files.length > 0) {
-      setStagedFiles(files);
-      setSplitMode('auto');
-      await runPreview(files, 'auto');
+    setError('');
+    try {
+      const outcome = await readDroppedEntries(e.dataTransfer);
+      if (outcome.files.length > 0 || outcome.skipped.length > 0) {
+        await applyReadOutcome(outcome);
+      }
+    } catch (err) {
+      setError(`读取拖入内容失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
   const handlePreviewPaste = async (textOverride?: string, nameOverride?: string) => {
     const text = textOverride ?? pasteText;
     if (!text.trim()) return;
+    setSkipNote('');
     const file: RawInputFile = {
       name: nameOverride || '粘贴的原始内容.txt',
       relativePath: nameOverride || 'pasted-content',
@@ -217,6 +331,7 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
     const target = (pathOverride ?? localPath).trim();
     if (!target) return;
     setScanNote('');
+    setSkipNote('');
     const request = beginPreview();
     try {
       const res = await api.scanLocalPath(target, 'auto');
@@ -315,7 +430,7 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
           >
             <p style={{ margin: '0 0 8px', fontWeight: 600 }}>拖入文件或整个文件夹到这里</p>
             <p className="muted" style={{ margin: '0 0 14px' }}>
-              支持 SRT / VTT / ASS 字幕（支持双文件自动配对）、DOCX / XLSX / PDF / TXT / Markdown / CSV / JSON / 聊天记录 / 图片 / 多文件目录
+              支持 SRT / VTT / ASS 字幕（支持双文件自动配对）、DOCX / XLSX / ODS / PDF / TXT / Markdown / CSV / JSON / 聊天记录 / 图片 / 多文件目录（单文件 ≤ 20 MB）
             </p>
             <div className="row" style={{ justifyContent: 'center' }}>
               <button className="btn" onClick={() => fileInputRef.current?.click()}>
@@ -330,7 +445,11 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
               type="file"
               multiple
               style={{ display: 'none' }}
-              onChange={(e) => handleFilesSelected(e.target.files, false)}
+              onChange={(e) => {
+                const picked = Array.from(e.target.files || []);
+                e.target.value = '';
+                void handleFilesSelected(picked, false);
+              }}
             />
             <input
               ref={folderInputRef}
@@ -338,7 +457,11 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
               multiple
               webkitdirectory=""
               style={{ display: 'none' }}
-              onChange={(e) => handleFilesSelected(e.target.files, true)}
+              onChange={(e) => {
+                const picked = Array.from(e.target.files || []);
+                e.target.value = '';
+                void handleFilesSelected(picked, true);
+              }}
             />
           </div>
 
@@ -392,6 +515,12 @@ export const StepImport: React.FC<Props> = ({ workspaceId, existingItems, rawSou
             <div style={{ marginTop: 8, fontSize: 12, color: 'var(--success)' }}>{scanNote}</div>
           )}
         </div>
+
+        {skipNote && !error && (
+          <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: 'var(--warn-soft, var(--surface-subtle))', color: 'var(--warn)', fontSize: 13 }}>
+            {skipNote}
+          </div>
+        )}
 
         {error && (
           <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: 13 }}>

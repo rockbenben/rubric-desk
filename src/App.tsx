@@ -78,19 +78,29 @@ export default function App() {
   const handleCreateWorkspace = async () => {
     const name = window.prompt('请输入新工作区名称：', `材料处理 ${workspaces.length + 1}`);
     if (!name?.trim()) return;
-    const created = await api.createWorkspace(name.trim());
-    setWorkspaces([created, ...workspaces]);
-    setActiveId(created.id);
-    await loadWorkspaceDetail(created.id);
-    setStep('import');
+    setStartupError('');
+    try {
+      const created = await api.createWorkspace(name.trim());
+      setWorkspaces([created, ...workspaces]);
+      setActiveId(created.id);
+      await loadWorkspaceDetail(created.id);
+      setStep('import');
+    } catch (e) {
+      setStartupError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleRenameWorkspace = async () => {
     if (!detail) return;
     const nextName = window.prompt('修改当前工作区名称：', detail.workspace.name);
     if (!nextName?.trim() || nextName.trim() === detail.workspace.name) return;
-    await api.renameWorkspace(detail.workspace.id, nextName.trim());
-    await loadWorkspaceDetail(detail.workspace.id);
+    setStartupError('');
+    try {
+      await api.renameWorkspace(detail.workspace.id, nextName.trim());
+      await loadWorkspaceDetail(detail.workspace.id);
+    } catch (e) {
+      setStartupError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleDeleteWorkspace = async () => {
@@ -99,13 +109,18 @@ export default function App() {
       `确定删除工作区「${detail.workspace.name}」吗？\n这会移除该工作区在本地 SQLite 中的分析记录与快照，不会影响您磁盘上的原始文件。独立测试集中的副本会保留。`,
     );
     if (!ok) return;
-    const res = await api.deleteWorkspace(detail.workspace.id);
-    setWorkspaces(res.workspaces);
-    const nextId = res.workspaces[0]?.id || '';
-    if (nextId) {
-      setActiveId(nextId);
-      await loadWorkspaceDetail(nextId);
-      setStep('import');
+    setStartupError('');
+    try {
+      const res = await api.deleteWorkspace(detail.workspace.id);
+      setWorkspaces(res.workspaces);
+      const nextId = res.workspaces[0]?.id || '';
+      if (nextId) {
+        setActiveId(nextId);
+        await loadWorkspaceDetail(nextId);
+        setStep('import');
+      }
+    } catch (e) {
+      setStartupError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -146,8 +161,14 @@ export default function App() {
             style={{ width: 'auto', minWidth: 180 }}
             value={activeId}
             onChange={async (e) => {
-              setActiveId(e.target.value);
-              await loadWorkspaceDetail(e.target.value);
+              setStartupError('');
+              const nextId = e.target.value;
+              setActiveId(nextId);
+              try {
+                await loadWorkspaceDetail(nextId);
+              } catch (err) {
+                setStartupError(err instanceof Error ? err.message : String(err));
+              }
             }}
           >
             {workspaces.map((w) => (
