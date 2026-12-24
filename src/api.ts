@@ -3,6 +3,7 @@ import type { DailyReviews, PriorityReview, DeclineSettings, ExamplePool, Templa
 import type { QuickInput, QuickRecord } from '../shared/quick';
 import type {
   AppSettings,
+  AppSettingsView,
   BatchRunProgress,
   CloudFieldConfig,
   CloudPayloadPreview,
@@ -67,9 +68,9 @@ export const api = {
   reviewQuick: (id: string, ruleId: string, verdict: string) =>
     request<QuickRecord>(`/api/quick/${id}`, { method: 'PATCH', body: JSON.stringify({ ruleId, verdict }) }),
   deleteQuick: (id: string) => request(`/api/quick/${id}`, { method: 'DELETE' }),
-  getSettings: () => request<AppSettings & { hasApiKey: boolean; hasRefinerApiKey?: boolean }>('/api/settings'),
+  getSettings: () => request<AppSettingsView>('/api/settings'),
   saveSettings: (patch: Partial<AppSettings>) =>
-    request<AppSettings & { hasApiKey: boolean; hasRefinerApiKey?: boolean }>('/api/settings', {
+    request<AppSettingsView>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
@@ -90,14 +91,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  importWebToolsSettings: (rawJson: unknown) =>
+  importRefinerSettings: (rawJson: unknown) =>
     request<{
       refinerMode: AppSettings['refinerMode'];
+      refinerProviderKey: string;
       refinerUrl: string;
       refinerApiKey: string;
       refinerModel: string;
       refinerProviderLabel: string;
-    }>('/api/settings/import-web-tools', {
+    }>('/api/settings/import-refiner-config', {
       method: 'POST',
       body: JSON.stringify(rawJson),
     }),

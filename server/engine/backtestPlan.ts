@@ -4,7 +4,7 @@ import type { Rule } from '../../shared/quick.js';
 import { answers, reviewedAnswer } from '../../shared/learning.js';
 import { sha256, type WorkbenchDB } from '../db.js';
 import { historyRows, type HistoryRow } from '../templateStats.js';
-import { resolveModelId } from '../adapters/geminiDecision.js';
+import { adapterIdForMode, resolveDecisionModel } from '../adapters/registry.js';
 import { applyLocalPiiRedaction, buildCloudPayload, canonical } from './payloadBuilder.js';
 
 type Input = string | ContentBlock[];
@@ -43,8 +43,8 @@ export function restoreInput(db: WorkbenchDB, row: HistoryRow): { input: Input; 
   const config = db.getWorkspace(result.workspaceId)?.cloudConfig;
   if (!item || !config) return;
   const { input } = buildCloudPayload(item, config);
-  const adapter = mode === 'mock' ? 'local-mock-decision' : 'gemini-decisions-v1beta';
-  const model = result.model.replace(' (local-mock)', '');
+  const adapter = adapterIdForMode(mode);
+  const model = result.model.replace(/ \((local-mock|local)\)$/, '');
   const signature = sha256(JSON.stringify([adapter, model, config, input]));
   if (db.getEvaluatedRuleVersions(item.id, signature).get(result.ruleId) !== result.ruleVersion) return;
   if (typeof input === 'string') return { input: redact(input), original: item.primaryText };
@@ -170,7 +170,7 @@ export function prepareBacktest(db: WorkbenchDB, template: ProcessingScheme, poo
   }
   if (pool) groupMaterials(pairs);
   const mode = settings.adapterMode;
-  const model = resolveModelId(settings.model);
+  const model = resolveDecisionModel(settings);
   const plan: TestPlan = {
     mode, model, skipped, examples: examples.filter(personal).length, last: db.lastBacktest(template.id),
     revision: sha256(JSON.stringify([template, mode, model, pairs.map(p => [p.sample, sha256(JSON.stringify(p.input))])])),

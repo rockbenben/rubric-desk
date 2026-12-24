@@ -263,7 +263,7 @@ export function Holdouts({ template: initial, reload, close }: {
       <p>{active.templateName} · {active.size} 题。仅在该模板确认优化后自动验收，不展示逐题答案，不参与生成建议或积累示例。</p>
       {scores?.length === 0 && <p>暂无验收成绩。请在「版本历史 → 批量回测」中查看并确认修改建议。</p>}
       {scores?.map(s => <div className="run-log" key={s.target ?? s.base + 1}>
-        <small>{date(s.at)} · {s.mode === 'mock' ? '本地模拟' : '云端'} · {s.model}</small>
+        <small>{date(s.at)} · {s.mode === 'mock' ? '本地模拟' : s.mode === 'local' ? '本地模型' : '云端'} · {s.model}</small>
         <div>V{s.base} {percent(s.before, s.size)}%（{s.before}/{s.size}） → V{s.target ?? s.base + 1} {percent(s.after, s.size)}%（{s.after}/{s.size}）
           <b className={s.after < s.before ? 'loss' : 'gain'}>{s.after === s.before ? '持平' :
             (s.after > s.before ? '提升 ' : '下降 ') + percent(Math.abs(s.after - s.before), s.size) + ' 个百分点'}</b>

@@ -11,26 +11,19 @@ import { sha256, type WorkbenchDB } from '../db.js';
 import type { DecisionModelAdapter } from '../adapters/base.js';
 import {
   DailyQuotaReachedError,
-  GeminiDecisionAdapter,
   isRateLimitError,
   MAX_QUESTIONS_PER_BATCH,
   parseRetryDelaySeconds,
   QuotaRateLimiter,
-  resolveModelId,
   SafetyBlockedError,
 } from '../adapters/geminiDecision.js';
-import { LocalMockDecisionAdapter } from '../adapters/localMockAdapter.js';
+import { createAdapter, resolveDecisionModel } from '../adapters/registry.js';
 import { buildCloudPayload } from './payloadBuilder.js';
 import { compileQuestions, normalizeAnswer } from './questionBuilder.js';
 
 export type RunnerEventListener = (event: string, payload: unknown) => void;
 
-export function createAdapter(settings: AppSettings): DecisionModelAdapter {
-  if (settings.adapterMode === 'gemini' && settings.geminiApiKey.trim()) {
-    return new GeminiDecisionAdapter(settings.geminiApiKey);
-  }
-  return new LocalMockDecisionAdapter();
-}
+export { createAdapter, resolveDecisionModel };
 
 export class BatchRunner {
   private status: BatchRunProgress['status'] = 'idle';
@@ -173,7 +166,8 @@ export class BatchRunner {
   }> {
     const { workspaceId, item, rules, cloudConfig, settings, adapter, force, isTrial, rateLimiter } = params;
     const { input: cloudInput } = buildCloudPayload(item, cloudConfig);
-    const inputSignature = sha256(JSON.stringify([adapter.id, settings.model, cloudConfig, cloudInput]));
+    const modelId = resolveDecisionModel(settings);
+    const inputSignature = sha256(JSON.stringify([adapter.id, modelId, cloudConfig, cloudInput]));
     const existingVersions = this.db.getEvaluatedRuleVersions(item.id, inputSignature);
     const targetRules = force
       ? rules
@@ -184,7 +178,6 @@ export class BatchRunner {
     }
 
     const { questions, keyToRule } = compileQuestions(targetRules);
-    const modelId = resolveModelId(settings.model);
     const allKeys = Object.keys(questions);
     const collected: Array<Omit<DecisionResult, 'id' | 'createdAt'>> = [];
     let totalInputTokens = 0;
@@ -407,13 +400,16 @@ export class BatchRunner {
       const settings = this.db.getSettings();
       const adapter = createAdapter(settings);
       const usage = this.db.getUsageTotals();
-      const limiter = new QuotaRateLimiter({
-        rpm: settings.rpm,
-        tpm: settings.tpm,
-        rpd: settings.rpd,
-        initialDailyRequests: usage.todayRequests,
-        initialQuotaDay: usage.quotaDay,
-      });
+      const limiter =
+        settings.adapterMode === 'gemini'
+          ? new QuotaRateLimiter({
+              rpm: settings.rpm,
+              tpm: settings.tpm,
+              rpd: settings.rpd,
+              initialDailyRequests: usage.todayRequests,
+              initialQuotaDay: usage.quotaDay,
+            })
+          : undefined;
 
       const force = mode === 'force' || mode === 'retry_failed';
       const concurrency = Math.max(1, Math.min(6, settings.concurrency || 2));
@@ -472,12 +468,17 @@ export class BatchRunner {
               this.log(`条目「${item.title}」处理失败：${msg}`, 'error');
             }
           } finally {
-            const snap = limiter.snapshot();
             const totals = this.db.getUsageTotals();
-            this.progress.usage = {
-              ...totals,
-              ...snap,
-            };
+            const snap = limiter?.snapshot();
+            this.progress.usage = snap
+              ? { ...totals, ...snap }
+              : {
+                  ...this.progress.usage,
+                  ...totals,
+                  rpmLimit: settings.rpm,
+                  tpmLimit: settings.tpm,
+                  rpdLimit: settings.rpd,
+                };
             this.emitState();
           }
         }

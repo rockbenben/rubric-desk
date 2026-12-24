@@ -6,7 +6,7 @@ DecisionDesk is a local-first workbench for quick decisions, reusable templates,
 
 - `src/` contains the React UI. Workflow steps live in `src/components/Step*.tsx`, API calls in `src/api.ts`, and global styles in `src/index.css`.
 - `server/index.ts` starts Express. Add input formats in `server/parsers/`, rule suggestions in `server/recommender/`, and model integrations in `server/adapters/`. Batch execution lives in `server/engine/`.
-- `shared/types.ts` defines client and server contracts. Regenerate `shared/providerCatalog.generated.ts` from upstream `web-tools-by-ai` using `yarn sync:providers --consumer=material-desk`. Avoid manual edits.
+- `shared/types.ts` defines client and server contracts. `shared/providerCatalog.generated.ts` is an auto-generated provider catalog; avoid manual edits.
 - `src-tauri/` contains the Rust desktop shell. Use synthetic files in `samples/` for manual import checks.
 
 ## Development and Build Commands

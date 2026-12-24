@@ -36,7 +36,7 @@ export function* historyRows(db: WorkbenchDB): Generator<HistoryRow> {
       if (!rule?.templateSource || result.isTrial) continue;
       const review = reviews.get(result.itemId + ':' + result.ruleId);
       yield { templateId: rule.templateSource.id, version: rule.templateSource.version, key: rule.templateSource.key, rule, result,
-        mode: result.model.endsWith('(local-mock)') ? 'mock' : 'gemini',
+        mode: result.model.endsWith('(local-mock)') ? 'mock' : result.model.endsWith('(local)') ? 'local' : 'gemini',
         flagged: review?.status === 'flagged', reviewedAt: review?.updatedAt,
         raw: review?.status === 'approved' ? result.verdictLabel : review?.status === 'overridden' ? review.overrideVerdict : undefined };
     }
@@ -59,7 +59,7 @@ export function templateStats(db: WorkbenchDB, analysisId?: string, analyze = an
     }));
     samples.set(template.id, []);
     stats[template.id] = {
-      gemini: emptyCounts(), mock: emptyCounts(),
+      gemini: emptyCounts(), local: emptyCounts(), mock: emptyCounts(),
       monitor: {
         decline: { ...db.declineSettings(template.id), warning: false },
         minimum: db.warningThreshold(template.id), minSamples: db.warningSamples(template.id),
@@ -81,9 +81,10 @@ export function templateStats(db: WorkbenchDB, analysisId?: string, analyze = an
   for (const row of historyRows(db)) {
     const { templateId, version, mode, rule, result, raw, quick, reviewedAt } = row;
     if (!templateId || templateId === 'snapshot') continue;
-    const group = stats[templateId] ??= { gemini: emptyCounts(), mock: emptyCounts() };
-    countAnswer(group[mode], rule, result, raw);
-    if (mode !== 'gemini' || result.isTrial || !group.monitor) continue;
+    const group = stats[templateId] ??= { gemini: emptyCounts(), local: emptyCounts(), mock: emptyCounts() };
+    const bucket = group[mode] ??= emptyCounts();
+    countAnswer(bucket, rule, result, raw);
+    if (mode === 'mock' || result.isTrial || !group.monitor) continue;
     const number = version ?? (quick && historicalVersion(templateId, quick));
     const release = number && performance.get(templateId)?.get(number);
     if (!release) continue;

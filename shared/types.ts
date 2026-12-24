@@ -23,9 +23,9 @@ export type SplitMode =
 
 export type QuestionType = 'noul' | 'choice' | 'score';
 
-export type ModelId = 'gemini-decision-2' | 'gemini-decision-1';
+export type ModelId = string;
 
-export type AdapterMode = 'gemini' | 'mock';
+export type AdapterMode = 'gemini' | 'local' | 'mock';
 
 export type ContentBlock =
   | { type: 'text'; text: string }
@@ -225,20 +225,43 @@ export interface CloudPayloadPreview {
 
 export type RuleRefinerMode = 'd2_only' | 'openai_compat' | 'gemini_generate';
 
+export interface RefinerProviderConfig {
+  url?: string;
+  apiKey?: string;
+  model?: string;
+  label?: string;
+}
+
+export interface RefinerProviderConfigView extends RefinerProviderConfig {
+  hasApiKey?: boolean;
+}
+
 export interface AppSettings {
   geminiApiKey: string;
   model: ModelId;
   adapterMode: AdapterMode;
+  localDecisionUrl?: string;
+  localDecisionModel?: string;
+  localDecisionApiKey?: string;
   rpm: number;
   tpm: number;
   rpd: number;
   concurrency: number;
   lowConfidenceThreshold: number;
   refinerMode?: RuleRefinerMode;
+  refinerProviderKey?: string;
   refinerUrl?: string;
   refinerApiKey?: string;
   refinerModel?: string;
   refinerProviderLabel?: string;
+  refinerProviderConfigs?: Record<string, RefinerProviderConfig>;
+}
+
+export interface AppSettingsView extends Omit<AppSettings, 'refinerProviderConfigs'> {
+  hasApiKey: boolean;
+  hasLocalDecisionApiKey?: boolean;
+  hasRefinerApiKey?: boolean;
+  refinerProviderConfigs?: Record<string, RefinerProviderConfigView>;
 }
 
 export interface UsageSnapshot {

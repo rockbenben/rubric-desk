@@ -1,9 +1,15 @@
+import crypto from 'node:crypto';
 import type { AppSettings, CloudFieldConfig, MaterialItem } from '../../shared/types.js';
 import type { CompiledQuestion, DecisionModelAdapter } from '../adapters/base.js';
 import { DECISIONS_API_ENDPOINT, resolveModelId } from '../adapters/geminiDecision.js';
 import { buildCloudPayload } from '../engine/payloadBuilder.js';
-import { findWebToolsProvider } from '../../shared/webToolsProviders.js';
-import { PROVIDER_CATALOG } from '../../shared/providerCatalog.generated.js';
+import { findProviderPreset, inferProviderPresetKey } from '../../shared/providerPresets.js';
+import {
+  PROVIDER_CATALOG,
+  findCatalogProviderByEndpoint,
+  findCatalogThinkingPolicy,
+  findProvider,
+} from '../../shared/providerCatalog.generated.js';
 import { synthesizeRulesFromGoal, type DraftRule } from './goalParser.js';
 
 export interface SynthesizeResult {
@@ -351,13 +357,45 @@ export function completeOpenAICompatEndpoint(rawUrl: string): string {
   if (/\/chat\/completions$/i.test(cleaned)) return cleaned;
   for (const provider of PROVIDER_CATALOG) {
     if (provider.protocol !== 'openai') continue;
-    const endpoint = provider.endpoints.find((e) => e.baseUrl === cleaned && e.url.endsWith('/chat/completions'));
+    const allEndpoints = [...provider.endpoints, ...(provider.compatibilityEndpoints ?? [])];
+    const endpoint = allEndpoints.find((e) => e.baseUrl === cleaned && e.url.endsWith('/chat/completions'));
     if (endpoint) return endpoint.url;
   }
   if (/\/v1$/i.test(cleaned) || /\/compatible-mode\/v1$/i.test(cleaned)) {
     return `${cleaned}/chat/completions`;
   }
   return `${cleaned}/v1/chat/completions`;
+}
+
+export function shouldOmitTemperature(
+  protocol: 'openai' | 'gemini',
+  endpoint: string,
+  model: string,
+): boolean {
+  const trimmedModel = model.trim();
+  if (!trimmedModel) return false;
+  if (protocol === 'gemini') {
+    const provider = findProvider('gemini');
+    return findCatalogThinkingPolicy(provider, trimmedModel)?.fixedTemperature === true;
+  }
+  const provider = findCatalogProviderByEndpoint(endpoint, 'openai');
+  return findCatalogThinkingPolicy(provider, trimmedModel, endpoint)?.fixedTemperature === true;
+}
+
+export function isUnsupportedTemperatureError(errorPayload: unknown, errorMessage: string): boolean {
+  if (errorPayload && typeof errorPayload === 'object') {
+    const err = errorPayload as { param?: unknown };
+    if (typeof err.param === 'string' && err.param.toLowerCase() === 'temperature') {
+      return true;
+    }
+  }
+  const msg = errorMessage || '';
+  return (
+    /\btemperature\b/i.test(msg) &&
+    /(unsupported|not\s+support|only\s+(?:the\s+)?default|fixed|cannot|can't|must\s+be|invalid|disallowed|not\s+allowed|does\s+not\s+accept|unrecognized|unknown\s+parameter|不支持|不能|固定|无效)/i.test(
+      msg,
+    )
+  );
 }
 
 export async function refineRulesWithExternalLlm(params: {
@@ -380,27 +418,46 @@ export async function refineRulesWithExternalLlm(params: {
       /\/decisions$/,
       `/models/${encodeURIComponent(model)}:generateContent`,
     );
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: 'user', parts: [{ text: user }] }],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: 'application/json',
+
+    const sendGeminiRequest = async (includeTemperature: boolean) => {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
         },
-      }),
-    });
-    const data = (await resp.json().catch(() => ({}))) as {
-      error?: { message?: string };
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [{ role: 'user', parts: [{ text: user }] }],
+          generationConfig: {
+            ...(includeTemperature ? { temperature: 0.2 } : {}),
+            responseMimeType: 'application/json',
+          },
+        }),
+      });
+      const rawText = await resp.text();
+      let data: {
+        error?: { message?: string; param?: string };
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      } = {};
+      try {
+        data = JSON.parse(rawText) as typeof data;
+      } catch {
+        // Non-JSON error body; keep rawText for diagnostics.
+      }
+      return { resp, data, rawText };
     };
+
+    const initialIncludeTemp = !shouldOmitTemperature('gemini', endpoint, model);
+    let { resp, data, rawText } = await sendGeminiRequest(initialIncludeTemp);
+    if (!resp.ok && initialIncludeTemp) {
+      const errText = data.error?.message || rawText.trim() || `Gemini 生成接口错误 (${resp.status})`;
+      if (isUnsupportedTemperatureError(data.error, errText)) {
+        ({ resp, data, rawText } = await sendGeminiRequest(false));
+      }
+    }
     if (!resp.ok) {
-      throw new Error(data.error?.message || `Gemini 生成接口错误 (${resp.status})`);
+      throw new Error(data.error?.message || rawText.trim() || `Gemini 生成接口错误 (${resp.status})`);
     }
     const content = data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
     const parsed = parseJsonFromLlmText(content);
@@ -416,33 +473,61 @@ export async function refineRulesWithExternalLlm(params: {
 
   const endpoint = completeOpenAICompatEndpoint(settings.refinerUrl || '');
   if (!endpoint) {
-    throw new Error('请先在「设置」中填写 OpenAI 兼容接口地址，或一键导入 web-tools 设置 JSON。');
+    throw new Error('请先在「设置」中填写 OpenAI 兼容接口地址，或从预设 Provider 中选择。');
   }
   const apiKey = (settings.refinerApiKey || '').trim();
   const model = (settings.refinerModel || '').trim();
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-    },
-    body: JSON.stringify({
-      ...(model ? { model } : {}),
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: user },
-      ],
-      temperature: 0.2,
-      stream: false,
-    }),
-  });
-  const data = (await resp.json().catch(() => ({}))) as {
-    error?: { message?: string } | string;
-    choices?: Array<{ message?: { content?: string } }>;
+  const catalogProvider = findCatalogProviderByEndpoint(endpoint, 'openai');
+  const sessionHeaderName = catalogProvider?.sessionHeader;
+  const sessionHeaderValue = sessionHeaderName ? crypto.randomUUID() : '';
+
+  const sendOpenAiRequest = async (includeTemperature: boolean) => {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        ...(sessionHeaderName ? { [sessionHeaderName]: sessionHeaderValue } : {}),
+      },
+      body: JSON.stringify({
+        ...(model ? { model } : {}),
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+        ...(includeTemperature ? { temperature: 0.2 } : {}),
+        stream: false,
+      }),
+    });
+    const rawText = await resp.text();
+    let data: {
+      error?: { message?: string; param?: string } | string;
+      choices?: Array<{ message?: { content?: string } }>;
+    } = {};
+    try {
+      data = JSON.parse(rawText) as typeof data;
+    } catch {
+      // Non-JSON error body; keep rawText for diagnostics.
+    }
+    return { resp, data, rawText };
   };
+
+  const initialIncludeTemp = !shouldOmitTemperature('openai', endpoint, model);
+  let { resp, data, rawText } = await sendOpenAiRequest(initialIncludeTemp);
+  if (!resp.ok && initialIncludeTemp) {
+    const errText =
+      typeof data.error === 'string'
+        ? data.error
+        : data.error?.message || rawText.trim() || `规则细化接口错误 (${resp.status})`;
+    if (isUnsupportedTemperatureError(data.error, errText)) {
+      ({ resp, data, rawText } = await sendOpenAiRequest(false));
+    }
+  }
   if (!resp.ok) {
     const errText =
-      typeof data.error === 'string' ? data.error : data.error?.message || `规则细化接口错误 (${resp.status})`;
+      typeof data.error === 'string'
+        ? data.error
+        : data.error?.message || rawText.trim() || `规则细化接口错误 (${resp.status})`;
     throw new Error(errText);
   }
   const content = data.choices?.[0]?.message?.content || '';
@@ -458,17 +543,59 @@ export async function refineRulesWithExternalLlm(params: {
   };
 }
 
-export function parseWebToolsSettingsJson(raw: unknown): {
+export function parseProviderSettingsJson(raw: unknown): {
   refinerMode: AppSettings['refinerMode'];
+  refinerProviderKey: string;
   refinerUrl: string;
   refinerApiKey: string;
   refinerModel: string;
   refinerProviderLabel: string;
 } {
-  if (!raw || typeof raw !== 'object') {
-    throw new Error('无效的 web-tools 设置 JSON 文件');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('无效的配置文件（需为 JSON 对象）');
   }
   const obj = raw as Record<string, unknown>;
+
+  const directUrl = String(obj.refinerUrl || obj.url || obj.baseUrl || '').trim();
+  const directApiKey = String(obj.refinerApiKey || obj.apiKey || '').trim();
+  const directModel = String(obj.refinerModel || obj.model || '').trim();
+  const directProvider = String(obj.refinerProviderKey || obj.provider || '').trim().toLowerCase();
+  const directMode = String(obj.refinerMode || obj.mode || '').trim().toLowerCase();
+
+  if (directUrl || directApiKey || directModel || directProvider) {
+    if (directMode === 'gemini_generate' || directProvider === 'gemini') {
+      return {
+        refinerMode: 'gemini_generate',
+        refinerProviderKey: 'gemini',
+        refinerUrl: '',
+        refinerApiKey: directApiKey,
+        refinerModel: directModel || 'gemini-2.5-flash',
+        refinerProviderLabel: String(obj.refinerProviderLabel || obj.label || 'Gemini').trim(),
+      };
+    }
+    const preset = directProvider ? findProviderPreset(directProvider) : undefined;
+    const rawUrl = directUrl || preset?.defaultUrl || '';
+    const refinerUrl = rawUrl ? completeOpenAICompatEndpoint(rawUrl) : '';
+    const refinerProviderLabel = String(
+      obj.refinerProviderLabel || obj.label || preset?.label || directProvider || 'Custom',
+    ).trim();
+    const refinerProviderKey =
+      preset?.key ||
+      inferProviderPresetKey({
+        refinerMode: 'openai_compat',
+        refinerUrl,
+        refinerProviderLabel,
+      });
+    return {
+      refinerMode: 'openai_compat',
+      refinerProviderKey,
+      refinerUrl,
+      refinerApiKey: directApiKey,
+      refinerModel: directModel || preset?.defaultModel || '',
+      refinerProviderLabel,
+    };
+  }
+
   const configs = (obj.translationConfigs || obj.configs || {}) as Record<string, Record<string, unknown>>;
   const method = String(obj.translationMethod || obj.method || '').trim().toLowerCase();
 
@@ -483,7 +610,17 @@ export function parseWebToolsSettingsJson(raw: unknown): {
       chosenMethod = 'llm';
       cfg = presetList[0].config;
     } else {
-      for (const candidate of ['deepseek', 'openai', 'gemini', 'openrouter', 'siliconflow', 'dashscope', 'llm']) {
+      for (const candidate of [
+        'deepseek',
+        'openai',
+        'gemini',
+        'openrouter',
+        'siliconflow',
+        'bailian',
+        'qwenPlatform',
+        'dashscope',
+        'llm',
+      ]) {
         const c = configs[candidate];
         if (c && (c.apiKey || c.url)) {
           chosenMethod = candidate;
@@ -495,26 +632,37 @@ export function parseWebToolsSettingsJson(raw: unknown): {
   }
 
   if (!cfg) {
-    throw new Error('未在 JSON 中找到可用的 LLM 配置（需包含 translationConfigs 或 llmPresets）');
+    throw new Error('未在 JSON 中找到可用的模型配置（需包含 url / model / apiKey 或 configs）');
   }
 
   if (chosenMethod === 'gemini') {
     return {
       refinerMode: 'gemini_generate',
+      refinerProviderKey: 'gemini',
       refinerUrl: '',
       refinerApiKey: String(cfg.apiKey || '').trim(),
       refinerModel: String(cfg.model || 'gemini-2.5-flash').trim(),
-      refinerProviderLabel: 'Gemini (web-tools)',
+      refinerProviderLabel: 'Gemini',
     };
   }
 
-  const preset = findWebToolsProvider(chosenMethod);
+  const preset = findProviderPreset(chosenMethod);
   const rawUrl = String(cfg.url || preset?.defaultUrl || '').trim();
+  const refinerUrl = rawUrl ? completeOpenAICompatEndpoint(rawUrl) : '';
+  const refinerProviderLabel = preset ? preset.label : (chosenMethod || 'Custom');
+  const refinerProviderKey =
+    preset?.key ||
+    inferProviderPresetKey({
+      refinerMode: 'openai_compat',
+      refinerUrl,
+      refinerProviderLabel,
+    });
   return {
     refinerMode: 'openai_compat',
-    refinerUrl: rawUrl ? completeOpenAICompatEndpoint(rawUrl) : '',
+    refinerProviderKey,
+    refinerUrl,
     refinerApiKey: String(cfg.apiKey || '').trim(),
     refinerModel: String(cfg.model || preset?.defaultModel || '').trim(),
-    refinerProviderLabel: preset ? `${preset.label} (web-tools)` : `${chosenMethod || 'Custom'} (web-tools)`,
+    refinerProviderLabel,
   };
 }

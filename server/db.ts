@@ -38,16 +38,21 @@ export const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
   model: 'gemini-decision-2',
   adapterMode: 'mock',
+  localDecisionUrl: '',
+  localDecisionModel: '',
+  localDecisionApiKey: '',
   rpm: 120,
   tpm: 50000,
   rpd: 10000,
   concurrency: 2,
   lowConfidenceThreshold: 0.75,
   refinerMode: 'd2_only',
+  refinerProviderKey: '',
   refinerUrl: '',
   refinerApiKey: '',
   refinerModel: 'gemini-2.5-flash',
   refinerProviderLabel: '',
+  refinerProviderConfigs: {},
 };
 
 export function quotaDayStr(): string {

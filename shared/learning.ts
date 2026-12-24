@@ -157,7 +157,7 @@ export interface ReleaseMonitor {
   warning: boolean;
 }
 
-export type TemplateStats = Record<string, { gemini: Counts; mock: Counts; monitor?: ReleaseMonitor }>;
+export type TemplateStats = Record<string, { gemini: Counts; local?: Counts; mock: Counts; monitor?: ReleaseMonitor }>;
 
 export const emptyCounts = (): Counts => ({ total: 0, reviewed: 0, correct: 0, invalid: 0 });
 

@@ -27,7 +27,7 @@ function Scores({ left, right }: { left: VersionScore[]; right: VersionScore[] }
       const delta = first && second ? percentage(second.correct - first.correct, s.size) : undefined;
       return <section key={key}>
         <div className="desk-line">
-          <strong>{s.setName} · {s.mode === 'mock' ? '本地模拟' : '云端'} · {s.model}</strong>
+          <strong>{s.setName} · {s.mode === 'mock' ? '本地模拟' : s.mode === 'local' ? '本地模型' : '云端'} · {s.model}</strong>
           {delta !== undefined && <b className={delta > 0 ? 'gain' : delta < 0 ? 'loss' : ''}>
             {delta > 0 ? '+' : ''}{delta} 个百分点</b>}
         </div>

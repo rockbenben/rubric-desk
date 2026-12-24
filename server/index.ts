@@ -1,5 +1,6 @@
 import { conflicts, reservedMessage } from './engine/holdout.js';
 import { releaseIssue } from '../shared/release.js';
+import { hasRealDecisionEngine, resolveDecisionModel } from './adapters/registry.js';
 import { resolveModelId } from './adapters/geminiDecision.js';
 import { backtestRouter } from './backtest.js';
 import { dailyReviews, type DailyCandidate } from './engine/dailyReviews.js';
@@ -13,19 +14,23 @@ import express from 'express';
 import cors from 'cors';
 import type {
   AppSettings,
+  AppSettingsView,
   CloudFieldConfig,
   DecisionRule,
   ProcessingScheme,
   RawInputFile,
+  RefinerProviderConfig,
+  RefinerProviderConfigView,
   SplitMode,
 } from '../shared/types.js';
+import { inferProviderPresetKey } from '../shared/providerPresets.js';
 import { WorkbenchDB } from './db.js';
 import { previewParse } from './parsers/index.js';
 import { preprocessRawFiles } from './parsers/documentExtractor.js';
 import { scanLocalPath } from './parsers/localScanner.js';
 import { recommendActions } from './recommender/index.js';
 import {
-  parseWebToolsSettingsJson,
+  parseProviderSettingsJson,
   refineRulesWithExternalLlm,
   synthesizeRulesWithD2,
 } from './recommender/ruleRefiner.js';
@@ -62,40 +67,176 @@ export async function createApp(dbPath?: string) {
   });
 
   const maskKey = (k?: string) => (k && k.trim() ? `${k.slice(0, 6)}...${k.slice(-4)}` : '');
+  const isMaskedKey = (v: unknown): v is string => typeof v === 'string' && v.includes('...');
 
-  app.get('/api/settings', (_req, res) => {
-    const s = db.getSettings();
-    res.json({
+  const buildProviderConfigMap = (s: AppSettings): Record<string, RefinerProviderConfig> => {
+    const map: Record<string, RefinerProviderConfig> = {};
+    if (s.refinerProviderConfigs && typeof s.refinerProviderConfigs === 'object') {
+      for (const [k, cfg] of Object.entries(s.refinerProviderConfigs)) {
+        if (k && cfg && typeof cfg === 'object') {
+          map[k] = {
+            url: typeof cfg.url === 'string' ? cfg.url : undefined,
+            apiKey: typeof cfg.apiKey === 'string' ? cfg.apiKey : undefined,
+            model: typeof cfg.model === 'string' ? cfg.model : undefined,
+            label: typeof cfg.label === 'string' ? cfg.label : undefined,
+          };
+        }
+      }
+    }
+    if (s.refinerMode && s.refinerMode !== 'd2_only') {
+      const inferredKey = inferProviderPresetKey(s);
+      if (inferredKey && !map[inferredKey] && (s.refinerApiKey || s.refinerUrl || s.refinerModel)) {
+        map[inferredKey] = {
+          url: s.refinerUrl || '',
+          apiKey: s.refinerApiKey || '',
+          model: s.refinerModel || '',
+          label: s.refinerProviderLabel || '',
+        };
+      }
+    }
+    return map;
+  };
+
+  const toSettingsView = (s: AppSettings): AppSettingsView => {
+    const providerMap = buildProviderConfigMap(s);
+    const activeProviderKey =
+      s.refinerMode && s.refinerMode !== 'd2_only'
+        ? inferProviderPresetKey(s)
+        : (s.refinerProviderKey || '');
+    const maskedConfigs: Record<string, RefinerProviderConfigView> = {};
+    for (const [k, cfg] of Object.entries(providerMap)) {
+      maskedConfigs[k] = {
+        url: cfg.url,
+        model: cfg.model,
+        label: cfg.label,
+        hasApiKey: Boolean((cfg.apiKey || '').trim()),
+        apiKey: maskKey(cfg.apiKey),
+      };
+    }
+    return {
       ...s,
+      model: resolveModelId(s.model),
+      refinerProviderKey: activeProviderKey,
       hasApiKey: Boolean(s.geminiApiKey.trim()),
       geminiApiKey: maskKey(s.geminiApiKey),
+      hasLocalDecisionApiKey: Boolean((s.localDecisionApiKey || '').trim()),
+      localDecisionApiKey: maskKey(s.localDecisionApiKey),
       hasRefinerApiKey: Boolean((s.refinerApiKey || '').trim()),
       refinerApiKey: maskKey(s.refinerApiKey),
-    });
+      refinerProviderConfigs: maskedConfigs,
+    };
+  };
+
+  const mergeProviderSettings = (current: AppSettings, incoming: Partial<AppSettings>): AppSettings => {
+    const mergedConfigs = buildProviderConfigMap(current);
+    const incomingConfigs = incoming.refinerProviderConfigs;
+    if (incomingConfigs && typeof incomingConfigs === 'object') {
+      for (const [k, cfg] of Object.entries(incomingConfigs)) {
+        if (!k || !cfg || typeof cfg !== 'object') continue;
+        const prev = mergedConfigs[k] || {};
+        const nextApiKey =
+          typeof cfg.apiKey === 'string'
+            ? isMaskedKey(cfg.apiKey)
+              ? prev.apiKey || ''
+              : cfg.apiKey
+            : prev.apiKey || '';
+        mergedConfigs[k] = {
+          url: typeof cfg.url === 'string' ? cfg.url : prev.url,
+          model: typeof cfg.model === 'string' ? cfg.model : prev.model,
+          label: typeof cfg.label === 'string' ? cfg.label : prev.label,
+          apiKey: nextApiKey,
+        };
+      }
+    }
+
+    const nextMode = incoming.refinerMode ?? current.refinerMode;
+    const nextUrl = incoming.refinerUrl !== undefined ? incoming.refinerUrl : current.refinerUrl;
+    const nextModel = incoming.refinerModel !== undefined ? incoming.refinerModel : current.refinerModel;
+    const nextLabel =
+      incoming.refinerProviderLabel !== undefined ? incoming.refinerProviderLabel : current.refinerProviderLabel;
+
+    const preservedProviderKey =
+      incoming.refinerProviderKey !== undefined
+        ? incoming.refinerProviderKey
+        : incoming.refinerUrl === undefined && incoming.refinerMode === undefined
+          ? current.refinerProviderKey
+          : undefined;
+
+    const activeProviderKey =
+      nextMode && nextMode !== 'd2_only'
+        ? inferProviderPresetKey({
+            refinerMode: nextMode,
+            refinerProviderKey: preservedProviderKey,
+            refinerUrl: nextUrl,
+            refinerProviderLabel: nextLabel,
+          })
+        : (incoming.refinerProviderKey ?? current.refinerProviderKey ?? '');
+
+    const storedForActive = activeProviderKey ? mergedConfigs[activeProviderKey]?.apiKey : undefined;
+    const fallbackActiveKey =
+      storedForActive !== undefined
+        ? storedForActive
+        : activeProviderKey && activeProviderKey === inferProviderPresetKey(current)
+          ? current.refinerApiKey || ''
+          : '';
+
+    const resolvedRefinerApiKey =
+      typeof incoming.refinerApiKey === 'string'
+        ? isMaskedKey(incoming.refinerApiKey)
+          ? fallbackActiveKey
+          : incoming.refinerApiKey
+        : fallbackActiveKey;
+
+    if (nextMode && nextMode !== 'd2_only' && activeProviderKey) {
+      mergedConfigs[activeProviderKey] = {
+        ...mergedConfigs[activeProviderKey],
+        url: nextUrl || '',
+        model: nextModel || '',
+        label: nextLabel || '',
+        apiKey: resolvedRefinerApiKey,
+      };
+    }
+
+    const resolvedGeminiApiKey =
+      typeof incoming.geminiApiKey === 'string' && !isMaskedKey(incoming.geminiApiKey)
+        ? incoming.geminiApiKey
+        : current.geminiApiKey;
+
+    const resolvedLocalDecisionApiKey =
+      typeof incoming.localDecisionApiKey === 'string' && !isMaskedKey(incoming.localDecisionApiKey)
+        ? incoming.localDecisionApiKey
+        : current.localDecisionApiKey || '';
+
+    return {
+      ...current,
+      ...incoming,
+      geminiApiKey: resolvedGeminiApiKey,
+      localDecisionApiKey: resolvedLocalDecisionApiKey,
+      refinerMode: nextMode,
+      refinerProviderKey: activeProviderKey,
+      refinerUrl: nextUrl,
+      refinerModel: nextModel,
+      refinerProviderLabel: nextLabel,
+      refinerApiKey: resolvedRefinerApiKey,
+      refinerProviderConfigs: mergedConfigs,
+    };
+  };
+
+  app.get('/api/settings', (_req, res) => {
+    res.json(toSettingsView(db.getSettings()));
   });
 
   app.put('/api/settings', (req, res) => {
-    const body = req.body as Partial<AppSettings>;
-    const patch: Partial<AppSettings> = { ...body };
-    if (typeof patch.geminiApiKey === 'string' && patch.geminiApiKey.includes('...')) {
-      delete patch.geminiApiKey;
-    }
-    if (typeof patch.refinerApiKey === 'string' && patch.refinerApiKey.includes('...')) {
-      delete patch.refinerApiKey;
-    }
-    const saved = db.saveSettings(patch);
-    res.json({
-      ...saved,
-      hasApiKey: Boolean(saved.geminiApiKey.trim()),
-      geminiApiKey: maskKey(saved.geminiApiKey),
-      hasRefinerApiKey: Boolean((saved.refinerApiKey || '').trim()),
-      refinerApiKey: maskKey(saved.refinerApiKey),
-    });
+    const body = (req.body || {}) as Partial<AppSettings>;
+    const current = db.getSettings();
+    const merged = mergeProviderSettings(current, body);
+    const saved = db.saveSettings(merged);
+    res.json(toSettingsView(saved));
   });
 
-  app.post('/api/settings/import-web-tools', (req, res) => {
+  app.post('/api/settings/import-refiner-config', (req, res) => {
     try {
-      const parsed = parseWebToolsSettingsJson(req.body);
+      const parsed = parseProviderSettingsJson(req.body);
       return res.json(parsed);
     } catch (err) {
       return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -106,25 +247,14 @@ export async function createApp(dbPath?: string) {
     const start = Date.now();
     try {
       const current = db.getSettings();
-      const merged: AppSettings = {
-        ...current,
-        ...(req.body as Partial<AppSettings>),
-        geminiApiKey:
-          typeof req.body?.geminiApiKey === 'string' && !req.body.geminiApiKey.includes('...')
-            ? req.body.geminiApiKey
-            : current.geminiApiKey,
-        refinerApiKey:
-          typeof req.body?.refinerApiKey === 'string' && !req.body.refinerApiKey.includes('...')
-            ? req.body.refinerApiKey
-            : current.refinerApiKey,
-      };
+      const merged = mergeProviderSettings(current, (req.body || {}) as Partial<AppSettings>);
       if (!merged.refinerMode || merged.refinerMode === 'd2_only') {
         const adapter = createAdapter(merged);
         const out = await synthesizeRulesWithD2({
           goal: '挑出紧急投诉并按问题类型分类',
           adapter,
-          model: merged.model,
-          isRealD2: merged.adapterMode === 'gemini' && Boolean(merged.geminiApiKey.trim()),
+          model: resolveDecisionModel(merged),
+          isRealD2: hasRealDecisionEngine(merged),
         });
         return res.json({
           ok: true,
@@ -158,14 +288,9 @@ export async function createApp(dbPath?: string) {
   app.post('/api/settings/test', async (req, res) => {
     try {
       const current = db.getSettings();
-      const candidateKey =
-        typeof req.body?.geminiApiKey === 'string' && !req.body.geminiApiKey.includes('...')
-          ? req.body.geminiApiKey
-          : current.geminiApiKey;
-      const mode = (req.body?.adapterMode as AppSettings['adapterMode']) || current.adapterMode;
-      const model = (req.body?.model as AppSettings['model']) || current.model;
-      const adapter = createAdapter({ ...current, geminiApiKey: candidateKey, adapterMode: mode, model });
-      const result = await adapter.testConnection(model);
+      const merged = mergeProviderSettings(current, (req.body || {}) as Partial<AppSettings>);
+      const adapter = createAdapter(merged);
+      const result = await adapter.testConnection(resolveDecisionModel(merged));
       res.json(result);
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -369,8 +494,8 @@ export async function createApp(dbPath?: string) {
         const fallback = await synthesizeRulesWithD2({
           goal,
           adapter,
-          model: settings.model,
-          isRealD2: settings.adapterMode === 'gemini' && Boolean(settings.geminiApiKey.trim()),
+          model: resolveDecisionModel(settings),
+          isRealD2: hasRealDecisionEngine(settings),
         });
         out = {
           ...fallback,
@@ -382,8 +507,8 @@ export async function createApp(dbPath?: string) {
       out = await synthesizeRulesWithD2({
         goal,
         adapter,
-        model: settings.model,
-        isRealD2: settings.adapterMode === 'gemini' && Boolean(settings.geminiApiKey.trim()),
+        model: resolveDecisionModel(settings),
+        isRealD2: hasRealDecisionEngine(settings),
       });
     }
 
@@ -494,7 +619,7 @@ export async function createApp(dbPath?: string) {
     const preview = previewCloudPayload({
       item: target,
       config: ws.cloudConfig,
-      model: settings.model,
+      model: resolveDecisionModel(settings),
       adapterMode: settings.adapterMode,
       questionCount: rules.length,
     });
@@ -673,7 +798,7 @@ export async function createApp(dbPath?: string) {
       else if (!review.size || review.correct === undefined) review.blocked = '验证未完成';
       else if (sets.length !== review.sets.length || sets.some(s => !review.sets.includes(s.id))) {
         review.blocked = '验证集已变化或不兼容，请重新优化';
-      } else if (review.mode !== settings.adapterMode || review.model !== resolveModelId(settings.model)) {
+      } else if (review.mode !== settings.adapterMode || review.model !== resolveDecisionModel(settings)) {
         review.blocked = '当前引擎或模型与验收时不一致';
       } else if (conflicts(db.holdoutGuards(), db.versionSnapshot(id, version.number)!.rules.flatMap(r => r.examples))) {
         review.blocked = '示例与留出材料重合';

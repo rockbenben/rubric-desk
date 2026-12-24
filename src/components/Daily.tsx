@@ -363,6 +363,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
               {stats ? <>
                 {stats[t.id]?.monitor && <MonitorButton monitor={stats[t.id].monitor!} open={() => setMonitorId(t.id)}/>}
                 <Rate counts={stats[t.id]?.gemini} label={index < 0 ? '历版实测准确率' : '实测准确率'}/>
+                {Boolean(stats[t.id]?.local?.total) && <Rate counts={stats[t.id].local} label="本地模型准确率"/>}
                 {Boolean(stats[t.id]?.mock.total) && <Rate counts={stats[t.id].mock} label="模拟一致率"/>}
               </> : <small>正在读取统计…</small>}
               <small>示例 {t.rules.reduce((n, rule) => n + rule.examples.length, 0)} 条</small>

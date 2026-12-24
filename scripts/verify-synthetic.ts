@@ -13,6 +13,7 @@ import { createApp } from '../server/index.js';
 import { presets, type QuickRecord } from '../shared/quick.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { WorkbenchDB } from '../server/db.js';
@@ -26,13 +27,18 @@ import { buildCloudPayload, previewCloudPayload } from '../server/engine/payload
 import { compileQuestions } from '../server/engine/questionBuilder.js';
 import { BatchRunner } from '../server/engine/batchRunner.js';
 import { LocalMockDecisionAdapter } from '../server/adapters/localMockAdapter.js';
+import { resolveModelId } from '../server/adapters/geminiDecision.js';
+import { resolveDecisionModel } from '../server/adapters/registry.js';
 import {
   buildRedactedSampleSnippets,
   completeOpenAICompatEndpoint,
-  parseWebToolsSettingsJson,
+  isUnsupportedTemperatureError,
+  parseProviderSettingsJson,
+  refineRulesWithExternalLlm,
+  shouldOmitTemperature,
   synthesizeRulesWithD2,
 } from '../server/recommender/ruleRefiner.js';
-import { findWebToolsProvider, WEB_TOOLS_PROVIDERS } from '../shared/webToolsProviders.js';
+import { findProviderPreset, PROVIDER_PRESETS } from '../shared/providerPresets.js';
 import { exportAsCsv, exportAsJson, exportAsMarkdown, exportAsXlsx } from '../server/exporters/index.js';
 
 async function main() {
@@ -356,17 +362,25 @@ async function main() {
   assert.equal(db.listMaterialItems(ws.id).length, 0);
   assert.equal(db.listRawSources(ws.id).length, 0);
 
-  console.log('12. Checking D2 meta-intent routing, web-tools provider registry, and settings JSON import...');
-  assert.ok(WEB_TOOLS_PROVIDERS.length >= 3);
-  const ollamaBase = findWebToolsProvider('ollama')!.defaultUrl.replace(/\/v1\/chat\/completions$/, '');
+  console.log('12. Checking D2 meta-intent routing, provider presets, config JSON import, and fixed-temperature fallback...');
+  assert.ok(PROVIDER_PRESETS.length >= 3);
+  const openAiPreset = findProviderPreset('openai');
+  const deepSeekPreset = findProviderPreset('deepseek');
+  const geminiPreset = findProviderPreset('gemini');
+  const customPreset = findProviderPreset('llm');
+  assert.ok(openAiPreset?.docs && openAiPreset?.apiKeyUrl);
+  assert.ok(deepSeekPreset?.docs && deepSeekPreset?.apiKeyUrl);
+  assert.ok(geminiPreset?.docs && geminiPreset?.apiKeyUrl);
+  assert.ok(customPreset && customPreset.endpoints.some((ep) => ep.label === 'Ollama' && Boolean(ep.docs)));
+  const ollamaBase = findProviderPreset('ollama')!.defaultUrl.replace(/\/v1\/chat\/completions$/, '');
   assert.equal(
     completeOpenAICompatEndpoint(ollamaBase),
-    findWebToolsProvider('ollama')!.defaultUrl,
+    findProviderPreset('ollama')!.defaultUrl,
   );
-  const dsV1 = findWebToolsProvider('deepseek')!.defaultUrl.replace(/\/chat\/completions$/, '');
+  const dsV1 = findProviderPreset('deepseek')!.defaultUrl.replace(/\/chat\/completions$/, '');
   assert.equal(
     completeOpenAICompatEndpoint(dsV1),
-    findWebToolsProvider('deepseek')!.defaultUrl,
+    findProviderPreset('deepseek')!.defaultUrl,
   );
 
   const mockD2Out = await synthesizeRulesWithD2({
@@ -378,7 +392,7 @@ async function main() {
   assert.equal(mockD2Out.engineUsed, 'd2_meta');
   assert.ok(mockD2Out.rules.length >= 1);
 
-  const importedDeepSeek = parseWebToolsSettingsJson({
+  const importedDeepSeek = parseProviderSettingsJson({
     translationMethod: 'deepseek',
     translationConfigs: {
       deepseek: { apiKey: 'sk-synthetic-demo-key', model: 'deepseek-chat' },
@@ -387,8 +401,18 @@ async function main() {
   assert.equal(importedDeepSeek.refinerMode, 'openai_compat');
   assert.ok(importedDeepSeek.refinerUrl.includes('deepseek.com'));
   assert.equal(importedDeepSeek.refinerModel, 'deepseek-chat');
+  assert.equal(importedDeepSeek.refinerProviderLabel, 'DeepSeek');
 
-  const importedGemini = parseWebToolsSettingsJson({
+  const importedFlat = parseProviderSettingsJson({
+    url: 'https://api.openai.com/v1',
+    apiKey: 'sk-flat-demo',
+    model: 'gpt-5-mini',
+  });
+  assert.equal(importedFlat.refinerMode, 'openai_compat');
+  assert.equal(importedFlat.refinerUrl, 'https://api.openai.com/v1/chat/completions');
+  assert.equal(importedFlat.refinerModel, 'gpt-5-mini');
+
+  const importedGemini = parseProviderSettingsJson({
     translationMethod: 'gemini',
     translationConfigs: {
       gemini: { apiKey: 'AIza-synthetic-demo', model: 'gemini-2.5-flash' },
@@ -396,6 +420,389 @@ async function main() {
   });
   assert.equal(importedGemini.refinerMode, 'gemini_generate');
   assert.equal(importedGemini.refinerModel, 'gemini-2.5-flash');
+  assert.equal(importedGemini.refinerProviderLabel, 'Gemini');
+
+  assert.equal(shouldOmitTemperature('openai', 'https://api.minimax.cn/v1/chat/completions', 'MiniMax-M4'), true);
+  assert.equal(shouldOmitTemperature('openai', 'https://api.deepseek.com/chat/completions', 'deepseek-chat'), false);
+  assert.equal(
+    isUnsupportedTemperatureError(
+      { param: 'temperature' },
+      "Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported.",
+    ),
+    true,
+  );
+  assert.equal(
+    isUnsupportedTemperatureError(
+      undefined,
+      "Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported.",
+    ),
+    true,
+  );
+  assert.equal(isUnsupportedTemperatureError({ param: 'api_key' }, 'Invalid API key'), false);
+
+  const refinerRequests: Array<{ path: string; auth: string; body: Record<string, unknown> }> = [];
+  const fakeRefinerServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}') as Record<string, unknown>;
+      refinerRequests.push({
+        path: req.url || '',
+        auth: String(req.headers.authorization || ''),
+        body,
+      });
+      res.setHeader('Content-Type', 'application/json');
+
+      if (req.url === '/fixed-temp/v1/chat/completions') {
+        if (body.temperature !== undefined) {
+          res.statusCode = 400;
+          res.end(
+            JSON.stringify({
+              error: {
+                message:
+                  "Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported.",
+                type: 'invalid_request_error',
+                param: 'temperature',
+                code: 'unsupported_value',
+              },
+            }),
+          );
+          return;
+        }
+        res.statusCode = 200;
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: '固定温度模型重试成功',
+                    rules: [
+                      {
+                        key: 'urgent_issue',
+                        name: '是否紧急问题',
+                        questionType: 'noul',
+                        instructions: '判断是否为紧急客诉',
+                        noulCriteria: {
+                          true_description: '需要立刻处理',
+                          false_description: '常规反馈',
+                        },
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.url === '/normal-temp/v1/chat/completions') {
+        assert.equal(body.temperature, 0.2);
+        res.statusCode = 200;
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: '常规模型一次成功',
+                    rules: [
+                      {
+                        key: 'normal_rule',
+                        name: '是否命中',
+                        questionType: 'noul',
+                        instructions: '判断是否命中',
+                        noulCriteria: { true_description: '命中', false_description: '未命中' },
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.url === '/local-decisions/v1/decisions') {
+        res.statusCode = 200;
+        const questions = (body.questions || {}) as Record<string, { type: string }>;
+        const answers: Record<string, unknown> = {};
+        for (const [k, q] of Object.entries(questions)) {
+          if (q.type === 'noul') {
+            answers[k] = { type: 'noul', noul: 0.91, confidence: 0.91 };
+          }
+        }
+        res.end(
+          JSON.stringify({
+            model: String(body.model || 'local-decision-v1'),
+            answers,
+            usage: { total_input_tokens: 42, total_output_tokens: 0 },
+          }),
+        );
+        return;
+      }
+
+      res.statusCode = 401;
+      res.end(JSON.stringify({ error: { message: 'Invalid API key' } }));
+    });
+  });
+
+  await new Promise<void>((resolve) => fakeRefinerServer.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = fakeRefinerServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const base = `http://127.0.0.1:${addr.port}`;
+    const baseSettings = db.getSettings();
+    const emptyCloud = {
+      includeTitle: true,
+      includePrimaryText: true,
+      selectedFields: [],
+      maxTextChars: 400,
+    };
+
+    const fixedTempRes = await refineRulesWithExternalLlm({
+      goal: '挑出紧急客诉',
+      items: [],
+      cloudConfig: emptyCloud,
+      settings: {
+        ...baseSettings,
+        refinerMode: 'openai_compat',
+        refinerUrl: `${base}/fixed-temp/v1/chat/completions`,
+        refinerModel: 'fixed-temp-model',
+        refinerApiKey: 'sk-test',
+      },
+    });
+    assert.equal(fixedTempRes.engineUsed, 'openai_compat');
+    assert.equal(fixedTempRes.rules.length, 1);
+    const fixedCalls = refinerRequests.filter((r) => r.path === '/fixed-temp/v1/chat/completions');
+    assert.equal(fixedCalls.length, 2);
+    assert.equal(fixedCalls[0].body.temperature, 0.2);
+    assert.equal('temperature' in fixedCalls[1].body, false);
+
+    const normalTempRes = await refineRulesWithExternalLlm({
+      goal: '挑出紧急客诉',
+      items: [],
+      cloudConfig: emptyCloud,
+      settings: {
+        ...baseSettings,
+        refinerMode: 'openai_compat',
+        refinerUrl: `${base}/normal-temp/v1/chat/completions`,
+        refinerModel: 'normal-temp-model',
+        refinerApiKey: 'sk-test',
+      },
+    });
+    assert.equal(normalTempRes.rules.length, 1);
+    const normalCalls = refinerRequests.filter((r) => r.path === '/normal-temp/v1/chat/completions');
+    assert.equal(normalCalls.length, 1);
+    assert.equal(normalCalls[0].body.temperature, 0.2);
+
+    await assert.rejects(
+      refineRulesWithExternalLlm({
+        goal: '挑出紧急客诉',
+        items: [],
+        cloudConfig: emptyCloud,
+        settings: {
+          ...baseSettings,
+          refinerMode: 'openai_compat',
+          refinerUrl: `${base}/auth-error/v1/chat/completions`,
+          refinerModel: 'normal-temp-model',
+          refinerApiKey: 'bad-key',
+        },
+      }),
+      /Invalid API key/,
+    );
+    const authCalls = refinerRequests.filter((r) => r.path === '/auth-error/v1/chat/completions');
+    assert.equal(authCalls.length, 1);
+
+    // Per-provider API key isolation across save, switch, reload, and test-refiner
+    const settingsDbPath = path.join(tmpDir, 'settings-providers.sqlite');
+    const settingsApp = await createApp(settingsDbPath);
+    const settingsServer = settingsApp.app.listen(0, '127.0.0.1');
+    await once(settingsServer, 'listening');
+    try {
+      const sAddr = settingsServer.address();
+      assert.ok(sAddr && typeof sAddr === 'object');
+      const apiBase = `http://127.0.0.1:${sAddr.port}`;
+
+      // 1) Save OpenAI with Key A
+      const put1 = await fetch(`${apiBase}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          refinerMode: 'openai_compat',
+          refinerProviderKey: 'openai',
+          refinerUrl: `${base}/normal-temp/v1/chat/completions`,
+          refinerModel: 'gpt-6-luna',
+          refinerApiKey: 'sk-openai-key-AAAA',
+          refinerProviderLabel: 'OpenAI',
+        }),
+      });
+      assert.equal(put1.status, 200);
+      const view1 = (await put1.json()) as {
+        refinerProviderKey: string;
+        refinerApiKey: string;
+        refinerProviderConfigs: Record<string, { apiKey?: string; hasApiKey?: boolean }>;
+      };
+      assert.equal(view1.refinerProviderKey, 'openai');
+      assert.equal(view1.refinerProviderConfigs.openai?.hasApiKey, true);
+      assert.ok(view1.refinerProviderConfigs.openai?.apiKey?.includes('...'));
+      assert.ok(!view1.refinerApiKey.includes('AAAA') || view1.refinerApiKey.includes('...'));
+
+      // 2) Switch to DeepSeek with Key B (keeping OpenAI masked in refinerProviderConfigs)
+      const put2 = await fetch(`${apiBase}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          refinerMode: 'openai_compat',
+          refinerProviderKey: 'deepseek',
+          refinerUrl: `${base}/normal-temp/v1/chat/completions`,
+          refinerModel: 'deepseek-flash',
+          refinerApiKey: 'sk-deepseek-key-BBBB',
+          refinerProviderLabel: 'DeepSeek',
+          refinerProviderConfigs: {
+            openai: view1.refinerProviderConfigs.openai,
+            deepseek: {
+              url: `${base}/normal-temp/v1/chat/completions`,
+              model: 'deepseek-flash',
+              apiKey: 'sk-deepseek-key-BBBB',
+              label: 'DeepSeek',
+            },
+          },
+        }),
+      });
+      assert.equal(put2.status, 200);
+      const view2 = (await put2.json()) as {
+        refinerProviderKey: string;
+        refinerProviderConfigs: Record<string, { apiKey?: string; hasApiKey?: boolean }>;
+      };
+      assert.equal(view2.refinerProviderKey, 'deepseek');
+      assert.equal(view2.refinerProviderConfigs.openai?.hasApiKey, true);
+      assert.equal(view2.refinerProviderConfigs.deepseek?.hasApiKey, true);
+      assert.notEqual(
+        view2.refinerProviderConfigs.openai?.apiKey,
+        view2.refinerProviderConfigs.deepseek?.apiKey,
+      );
+
+      // 3) Test switching back to OpenAI (using masked key) WITHOUT saving first -> must send Key A, NOT Key B!
+      const beforeOpenAiTest = refinerRequests.length;
+      const testOpenAi = await fetch(`${apiBase}/api/settings/test-refiner`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          refinerMode: 'openai_compat',
+          refinerProviderKey: 'openai',
+          refinerUrl: `${base}/normal-temp/v1/chat/completions`,
+          refinerModel: 'gpt-6-luna',
+          refinerApiKey: view2.refinerProviderConfigs.openai?.apiKey,
+          refinerProviderLabel: 'OpenAI',
+        }),
+      });
+      assert.equal(testOpenAi.status, 200);
+      assert.equal(refinerRequests[beforeOpenAiTest].auth, 'Bearer sk-openai-key-AAAA');
+
+      // 4) Test switching to unconfigured provider with empty key -> must NOT leak Key A or Key B!
+      const beforeEmptyTest = refinerRequests.length;
+      const testEmpty = await fetch(`${apiBase}/api/settings/test-refiner`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          refinerMode: 'openai_compat',
+          refinerProviderKey: 'siliconflow',
+          refinerUrl: `${base}/normal-temp/v1/chat/completions`,
+          refinerModel: 'deepseek-ai/DeepSeek-V3',
+          refinerApiKey: '',
+          refinerProviderLabel: 'SiliconFlow',
+        }),
+      });
+      assert.equal(testEmpty.status, 200);
+      assert.equal(refinerRequests[beforeEmptyTest].auth, '');
+
+      // 5) Check future model resolution & local decision HTTP adapter end-to-end
+      assert.equal(resolveModelId('gemini-decision-1'), 'gemini-decision-2');
+      assert.equal(resolveModelId('gemini-decision-3'), 'gemini-decision-3');
+      assert.equal(
+        resolveDecisionModel({ adapterMode: 'local', model: 'gemini-decision-2', localDecisionModel: 'my-local-v1' }),
+        'my-local-v1',
+      );
+
+      const putLocal = await fetch(`${apiBase}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adapterMode: 'local',
+          localDecisionUrl: `${base}/local-decisions/v1/decisions`,
+          localDecisionModel: 'my-local-v1',
+          localDecisionApiKey: 'local-secret-token-9999',
+        }),
+      });
+      assert.equal(putLocal.status, 200);
+      const localView = (await putLocal.json()) as {
+        adapterMode: string;
+        localDecisionUrl: string;
+        localDecisionModel: string;
+        localDecisionApiKey: string;
+        hasLocalDecisionApiKey: boolean;
+      };
+      assert.equal(localView.adapterMode, 'local');
+      assert.equal(localView.localDecisionModel, 'my-local-v1');
+      assert.equal(localView.hasLocalDecisionApiKey, true);
+      assert.ok(localView.localDecisionApiKey.includes('...'));
+
+      const beforeLocalTest = refinerRequests.length;
+      const testLocal = await fetch(`${apiBase}/api/settings/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adapterMode: 'local',
+          localDecisionUrl: `${base}/local-decisions/v1/decisions`,
+          localDecisionModel: 'my-local-v1',
+          localDecisionApiKey: localView.localDecisionApiKey,
+        }),
+      });
+      assert.equal(testLocal.status, 200);
+      const localTestRes = (await testLocal.json()) as { ok: boolean; model: string; sampleNoul: number };
+      assert.equal(localTestRes.ok, true);
+      assert.equal(localTestRes.model, 'my-local-v1 (local)');
+      assert.equal(localTestRes.sampleNoul, 0.91);
+      assert.equal(refinerRequests[beforeLocalTest].auth, 'Bearer local-secret-token-9999');
+
+      // 6) Partial PUT /api/settings must preserve custom-URL provider key & normalize legacy gemini-decision-1
+      const partialPut = await fetch(`${apiBase}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ concurrency: 4, model: 'gemini-decision-1' }),
+      });
+      assert.equal(partialPut.status, 200);
+      const partialView = (await partialPut.json()) as {
+        concurrency: number;
+        model: string;
+        refinerProviderKey: string;
+        hasRefinerApiKey: boolean;
+      };
+      assert.equal(partialView.concurrency, 4);
+      assert.equal(partialView.model, 'gemini-decision-2');
+      assert.equal(partialView.refinerProviderKey, 'deepseek');
+      assert.equal(partialView.hasRefinerApiKey, true);
+
+      // 7) Regional endpoint credential link & compatibility endpoint URL completion
+      const moonshotPreset = findProviderPreset('moonshot');
+      assert.ok(moonshotPreset?.endpoints.some((ep) => ep.label === 'International' && Boolean(ep.apiKeyUrl)));
+      assert.equal(
+        completeOpenAICompatEndpoint('https://api.minimaxi.com/v1'),
+        'https://api.minimaxi.com/v1/chat/completions',
+      );
+    } finally {
+      settingsServer.close();
+      settingsApp.db.flush();
+    }
+  } finally {
+    await new Promise<void>((resolve) => fakeRefinerServer.close(() => resolve()));
+  }
 
   const redactedSnippets = buildRedactedSampleSnippets(
     [

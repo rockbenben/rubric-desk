@@ -406,3 +406,22 @@ textarea {
   color: var(--text-muted);
   margin-bottom: 4px;
 }
+
+.settings-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.settings-link {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--primary);
+  text-decoration: none;
+}
+
+.settings-link:hover {
+  text-decoration: underline;
+  color: var(--primary-hover);
+}

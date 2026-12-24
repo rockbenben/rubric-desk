@@ -136,7 +136,12 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
           </div>
           {preview && (
             <span className={`badge ${preview.adapterMode === 'mock' ? 'badge-warn' : 'badge-blue'}`}>
-              当前引擎：{preview.adapterMode === 'mock' ? '本地模拟（不发往云端）' : preview.model}
+              当前引擎：
+              {preview.adapterMode === 'mock'
+                ? '本地模拟（不发往云端）'
+                : preview.adapterMode === 'local'
+                  ? `本地模型：${preview.model}（不发往云端）`
+                  : preview.model}
             </span>
           )}
         </div>

@@ -3,7 +3,7 @@ import { templateStats, type HistoryRow } from '../templateStats.js';
 import { analyzeDecline, materialHint } from '../declineAnalysis.js';
 import { inputFingerprints, restoreInput } from './backtestPlan.js';
 import { buildSuggestion, suggestCriteria } from './criteriaSuggestions.js';
-import { resolveModelId } from '../adapters/geminiDecision.js';
+import { resolveDecisionModel } from '../adapters/registry.js';
 import { sha256, type WorkbenchDB } from '../db.js';
 import { conflicts, matchCases, reservedMessage } from './holdout.js';
 
@@ -32,7 +32,7 @@ export function rankingPlan(db: WorkbenchDB, id: string, sets: HoldoutInfo[]) {
   const key = sets.map(s => s.id).sort().join(',');
   const settings = db.getSettings();
   const mode = settings.adapterMode;
-  const model = resolveModelId(settings.model);
+  const model = resolveDecisionModel(settings);
   const guards = db.holdoutGuards();
   const blocked: Record<number, string> = {};
   const samples = groups.flatMap(g => g.cases.map(c => c.sample));

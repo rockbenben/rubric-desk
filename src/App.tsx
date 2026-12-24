@@ -3,7 +3,7 @@ import { Daily, type Page } from './components/Daily';
 import { presets } from '../shared/quick';
 import React, { useCallback, useEffect, useState } from 'react';
 import type {
-  AppSettings,
+  AppSettingsView,
   ProcessingScheme,
   RecommendedAction,
   WorkspaceSummary,
@@ -34,7 +34,7 @@ export default function App() {
   const [detail, setDetail] = useState<WorkspaceDetailResponse | null>(null);
   const [recommendations, setRecommendations] = useState<RecommendedAction[]>([]);
   const [schemes, setSchemes] = useState<ProcessingScheme[]>([]);
-  const [settings, setSettings] = useState<(AppSettings & { hasApiKey: boolean }) | null>(null);
+  const [settings, setSettings] = useState<AppSettingsView | null>(null);
   const [showSettings, setShowSettings] = useState(false);
 
   const loadWorkspaceDetail = useCallback(async (wsId: string) => {
@@ -126,7 +126,14 @@ export default function App() {
             </button>)}
         </nav>
         <button className="engine" onClick={() => setShowSettings(true)} aria-label="引擎设置">
-          <span>{settings?.adapterMode === 'gemini' ? settings.model : '本地模拟'}</span><Settings size={18}/>
+          <span>
+            {settings?.adapterMode === 'gemini'
+              ? settings.model
+              : settings?.adapterMode === 'local'
+                ? `本地模型 · ${settings.localDecisionModel || 'local'}`
+                : '本地模拟'}
+          </span>
+          <Settings size={18}/>
         </button>
       </header>
       {startupError && <p role="alert" className="card">本地服务加载失败，请刷新重试。{startupError}</p>}

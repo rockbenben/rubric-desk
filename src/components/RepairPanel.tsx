@@ -71,7 +71,7 @@ export function RepairPanel({ id, available, busy, setBusy, reload }: {
       {plan ? '重新生成修复草稿' : '一键生成修复候选版'}
     </button>}
     {plan && !result && !scores && available && <>
-      <p>{plan.mode === 'mock' ? '本地模拟，仅用于验证流程' : '云端 · ' + plan.model} ·
+      <p>{plan.mode === 'mock' ? '本地模拟，仅用于验证流程' : (plan.mode === 'local' ? '本地模型 · ' : '云端 · ') + plan.model} ·
         测试集「{plan.sets.map(s => s.name).join('」「')}」共 {size} 题</p>
       {plan.head > plan.active && <p>确认创建后，上一个未上线候选版 V{plan.head} 将不能再上线。</p>}
       <label><input type="checkbox" checked={automatic} disabled={busy}

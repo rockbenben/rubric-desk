@@ -14,7 +14,7 @@ import { uid, type WorkbenchDB } from './db.js';
 import { presets } from '../shared/quick.js';
 import { answers, prediction } from '../shared/learning.js';
 import { summarize, type RankingEvent, type TestEvent, type TestPlan, type TestResult } from '../shared/backtest.js';
-import { createAdapter } from './engine/batchRunner.js';
+import { createAdapter, resolveDecisionModel } from './engine/batchRunner.js';
 import { personal, prepareBacktest, redact, type Pair } from './engine/backtestPlan.js';
 import { compileQuestions, normalizeAnswer } from './engine/questionBuilder.js';
 import type { DecisionModelAdapter } from './adapters/base.js';
@@ -155,6 +155,9 @@ export function backtestRouter(db: WorkbenchDB) {
     if (plan.mode === 'gemini' && (!settings.geminiApiKey.trim() || req.body.confirmCloud !== true)) {
       return res.status(400).json({ error: '请配置密钥并确认云端发送范围。' });
     }
+    if (plan.mode === 'local' && !(settings.localDecisionUrl || '').trim()) {
+      return res.status(400).json({ error: '请先在设置中填写本地判断模型接口地址。' });
+    }
     running = true;
     const controller = new AbortController();
     res.on('close', () => controller.abort());
@@ -237,6 +240,9 @@ export function backtestRouter(db: WorkbenchDB) {
     if (plan.mode === 'gemini' && (!settings.geminiApiKey.trim() || req.body.confirmCloud !== true)) {
       return res.status(400).json({ error: '请配置密钥并确认云端发送范围。' });
     }
+    if (plan.mode === 'local' && !(settings.localDecisionUrl || '').trim()) {
+      return res.status(400).json({ error: '请先在设置中填写本地判断模型接口地址。' });
+    }
     const critical: QuestionReview[] = [];
     if (approval !== undefined) {
       if (approval?.confirmed !== true) return res.status(400).json({ error: '需要确认修改内容。' });
@@ -310,7 +316,7 @@ export function backtestRouter(db: WorkbenchDB) {
         entries.push({ template, number, runs, validation });
       }
       const current = db.getSettings();
-      if (db.versionHead(id) !== (approval ? head + 1 : head) || current.adapterMode !== plan.mode || resolveModelId(current.model) !== plan.model) {
+      if (db.versionHead(id) !== (approval ? head + 1 : head) || current.adapterMode !== plan.mode || resolveDecisionModel(current) !== plan.model) {
         throw new Error('模板或模型发生变化，未保存本次排名。');
       }
       const [before, after] = entries;
@@ -412,6 +418,9 @@ export function backtestRouter(db: WorkbenchDB) {
     const settings = db.getSettings();
     if (plan.mode === 'gemini' && (!settings.geminiApiKey.trim() || req.body.confirmCloud !== true)) {
       return res.status(400).json({ error: '请配置密钥并确认云端发送范围。' });
+    }
+    if (plan.mode === 'local' && !(settings.localDecisionUrl || '').trim()) {
+      return res.status(400).json({ error: '请先在设置中填写本地判断模型接口地址。' });
     }
     running = true;
     const controller = new AbortController();

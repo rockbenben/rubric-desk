@@ -1,7 +1,7 @@
 import { rankPending } from './priorityReview.js';
 import type { ValidationProgress } from '../../shared/learning.js';
 import type { HoldoutInfo, SupplementPlan } from '../../shared/backtest.js';
-import { resolveModelId } from '../adapters/geminiDecision.js';
+import { resolveDecisionModel } from '../adapters/registry.js';
 import { sha256, uid, type WorkbenchDB } from '../db.js';
 import { prepareBacktest, type Pair, type PendingReview } from './backtestPlan.js';
 import { conflicts, freeze, matchCases } from './holdout.js';
@@ -16,7 +16,7 @@ export function supplementPool(db: WorkbenchDB, id: string, includePending = fal
   }
   const settings = db.getSettings();
   const { mode, model, base } = review;
-  const blocked = mode !== settings.adapterMode || model !== resolveModelId(settings.model)
+  const blocked = mode !== settings.adapterMode || model !== resolveDecisionModel(settings)
     ? '请切换回候选版验收时的引擎和模型。' : undefined;
   const target = latest.number;
   const live = db.versionSnapshot(id, base)!;
@@ -42,7 +42,7 @@ export function supplementPool(db: WorkbenchDB, id: string, includePending = fal
   const { pairs } = prepareBacktest(db, live, true, includePending ? pending : undefined);
   const exposed = (keys: string[], createdAt: string, mode: string) =>
     keys.some(key => history.used.has(sha256(key))) || Date.parse(createdAt) <= lastRun ||
-    (mode === 'gemini' && Date.parse(createdAt) <= lastRepair);
+    (mode !== 'mock' && Date.parse(createdAt) <= lastRepair);
   const pool = new Map<string, Map<string, Pair>>();
   const excluded = new Set<string>();
   for (const pair of pairs) {

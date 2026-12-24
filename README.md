@@ -237,8 +237,8 @@ DecisionDesk（`decision-desk`）用 Gemini Decision 2 辅助日常筛选、分�
 3. **原始数据只读留存与核验**：所有导入的原始文件/粘贴内容均以只读快照（含 SHA-256 校验值）写入本地 SQLite `raw_sources` 表，支持在导入页随时查看只读原文，绝不破坏或覆写原始材料；支持工作区新建、重命名与安全清理。
 4. **主动推荐操作 + 一句话生成与细化规则**：
    - 默认支持**纯 Gemini Decision 2 元意图路由**（无需额外模型授权），自动识别题型与业务场景，并在分类缺省时提供一键自定义标签引导；
-   - 可选接入 **`web-tools-by-ai` 兼容的多厂商 OpenAI 接口**（DeepSeek / OpenAI / OpenRouter / 硅基流动 / 阿里云百炼 / 本地 Ollama / LM Studio 等）或 **Gemini 生成模型**，结合本地脱敏样本自动生成更精准的规则 JSON；
-   - 支持一键导入 `web-tools-by-ai` 导出的 `translate-settings.json`；Provider 目录文件 `shared/providerCatalog.generated.ts` 由上游 `web-tools-by-ai` 运行 `yarn sync:providers --consumer=material-desk` 自动同步下发，无需手动维护。
+   - 可选接入**多厂商 OpenAI 兼容接口**（DeepSeek / OpenAI / OpenRouter / 硅基流动 / 阿里云百炼 / 本地 Ollama / LM Studio 等）或 **Gemini 生成模型**，内置常用 Provider 预设，结合本地脱敏样本自动生成更精准的规则 JSON；
+   - 支持一键导入 JSON 配置文件，快速填充模型接口地址、模型名称与 API Key。
 5. **自然语言 + 正反例闭环**：支持在线编辑规则与正反例示范；在试运行和人工复核结果中均可一键「+正例 / +反例」教给模型，系统自动递增规则版本并触发精准增量重评。
 6. **云端发送字段透明确认 + 本地隐私脱敏**：运行前逐项勾选将发送到云端的字段与图片/PDF 附件，支持发送前本地脱敏（手机号、邮箱、身份证号），脱敏仅作用于云端副本，本机原始快照保持完整。
 7. **先试运行，再批量执行**：先跑样本检查概率与置信度，满意后启动批量执行；支持暂停、恢复、停止、失败重试、按规则版本精准增量跳过，以及 RPM/TPM/RPD 滑动窗口限流。
@@ -251,7 +251,7 @@ DecisionDesk（`decision-desk`）用 Gemini Decision 2 辅助日常筛选、分�
 - **可扩展模块**：
   - `server/parsers/documentExtractor.ts` & `server/parsers/localScanner.ts`：纯 JS 富文档文本提取器与本地路径只读扫描器。
   - `server/parsers/index.ts`：通过 `registerParser()` 扩展更多文档、媒体或聊天导出格式。
-  - `server/adapters/base.ts`：通过实现 `DecisionModelAdapter` 扩展更多模型后端；内置 `GeminiDecisionAdapter`（官方 `v1beta/decisions` REST 接口，支持多模态 `ContentBlock[]`）与 `LocalMockDecisionAdapter`（零 API Key 体验与自动化验收）。
+  - `server/adapters/base.ts` & `server/adapters/registry.ts`：通过实现 `DecisionModelAdapter` 并调用 `registerDecisionAdapter()` 扩展更多云端或本地判断模型；内置 `GeminiDecisionAdapter`（官方 `v1beta/decisions` REST 接口，支持多模态 `ContentBlock[]`）、`LocalDecisionAdapter`（自建/局域网 HTTP Decisions 协议接口）与 `LocalMockDecisionAdapter`（关键词启发式模拟与自动化验收）。
 
 ## 快速启动（Web / 本地开发）
 

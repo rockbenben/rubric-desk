@@ -3,7 +3,7 @@ import type { ProcessingScheme, RuleExample } from '../../shared/types.js';
 import { presets, type Rule } from '../../shared/quick.js';
 import { answers } from '../../shared/learning.js';
 import { sha256, type WorkbenchDB } from '../db.js';
-import { resolveModelId } from '../adapters/geminiDecision.js';
+import { resolveDecisionModel } from '../adapters/registry.js';
 import { canonical, personal, type Pair } from './backtestPlan.js';
 
 export interface FrozenCase {
@@ -58,8 +58,9 @@ export function matchCases(template: ProcessingScheme, info: HoldoutInfo, cases:
 
 export function fixedPlan(db: WorkbenchDB, template: ProcessingScheme, info: HoldoutInfo) {
   const cases = db.holdoutCases(info.id);
-  const { adapterMode: mode, model: configured } = db.getSettings();
-  const model = resolveModelId(configured);
+  const settings = db.getSettings();
+  const mode = settings.adapterMode;
+  const model = resolveDecisionModel(settings);
   const { pairs, blocked } = matchCases(template, info, cases);
   const runs = db.holdoutRuns(info.id);
   const plan: TestPlan = {

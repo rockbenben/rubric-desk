@@ -3,10 +3,10 @@ import { Router } from 'express';
 import type { ContentBlock, DecisionRule } from '../shared/types.js';
 import type { QuickInput, QuickRecord } from '../shared/quick.js';
 import { uid, type WorkbenchDB } from './db.js';
-import { createAdapter } from './engine/batchRunner.js';
+import { createAdapter, resolveDecisionModel } from './engine/batchRunner.js';
 import { applyLocalPiiRedaction } from './engine/payloadBuilder.js';
 import { compileQuestions, normalizeAnswer } from './engine/questionBuilder.js';
-import { MAX_QUESTIONS_PER_BATCH, resolveModelId } from './adapters/geminiDecision.js';
+import { MAX_QUESTIONS_PER_BATCH } from './adapters/geminiDecision.js';
 
 const redact = (text: string) =>
   applyLocalPiiRedaction(text, { maskEmail: true, maskPhone: true, maskIdCard: true }).text;
@@ -45,6 +45,9 @@ export function quickRouter(db: WorkbenchDB) {
       const settings = db.getSettings();
       if (mode !== settings.adapterMode) throw new Error('引擎已切换，请刷新后重新确认。');
       if (mode === 'gemini' && !settings.geminiApiKey.trim()) throw new Error('请先在设置中填写 Gemini API Key。');
+      if (mode === 'local' && !(settings.localDecisionUrl || '').trim()) {
+        throw new Error('请先在设置中填写本地判断模型接口地址。');
+      }
       if (typeof text !== 'string' || (!text.trim() && !image)) throw new Error('请输入文字或添加图片。');
       const input: ContentBlock[] = [];
       if (text.trim()) input.push({ type: 'text', text: redact(text) });
@@ -70,7 +73,7 @@ export function quickRouter(db: WorkbenchDB) {
       const { questions, keyToRule } = compileQuestions(rules);
       for (const q of Object.values(questions)) q.instructions = redact(q.instructions);
       const response = await createAdapter(settings).evaluate({
-        model: resolveModelId(settings.model), input: image ? input : redact(text), questions,
+        model: resolveDecisionModel(settings), input: image ? input : redact(text), questions,
       });
       db.addUsage(response.inputTokens);
       const results = Object.entries(keyToRule).map(([key, rule]) => {

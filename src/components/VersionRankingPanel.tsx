@@ -127,7 +127,7 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
     {!plan && !!ids.length && !error && <p>正在检查版本和题目…</p>}
     {plan && <>
       <div className="desk-line test-actions">
-        <strong>{plan.mode === 'mock' ? '本地模拟' : '云端'} · {plan.model}</strong>
+        <strong>{plan.mode === 'mock' ? '本地模拟' : plan.mode === 'local' ? '本地模型' : '云端'} · {plan.model}</strong>
         <label><input type="checkbox" disabled={pending || !eligible.length}
           checked={!!eligible.length && selected.size === eligible.length}
           onChange={e => { setFresh(false); setSelected(new Set(e.target.checked ? eligible.map(v => v.number) : [])); }}/>

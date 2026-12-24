@@ -8,13 +8,14 @@ import type {
 } from './base.js';
 
 export const DECISIONS_API_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
-export const SUPPORTED_MODELS: readonly ModelId[] = ['gemini-decision-2', 'gemini-decision-1'];
+export const SUPPORTED_MODELS: readonly ModelId[] = ['gemini-decision-2'];
 export const DEFAULT_MODEL_ID: ModelId = 'gemini-decision-2';
 export const MAX_QUESTIONS_PER_BATCH = 900;
 
 export function resolveModelId(model?: string): ModelId {
-  const trimmed = (model || '').trim() as ModelId;
-  return SUPPORTED_MODELS.includes(trimmed) ? trimmed : DEFAULT_MODEL_ID;
+  const trimmed = (model || '').trim();
+  if (!trimmed || trimmed === 'gemini-decision-1') return DEFAULT_MODEL_ID;
+  return trimmed;
 }
 
 export class DailyQuotaReachedError extends Error {
