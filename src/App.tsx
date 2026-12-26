@@ -404,6 +404,8 @@ export default function App() {
               <StepBatchRun
                 key={detail.workspace.id}
                 workspaceId={detail.workspace.id}
+                cloudConfig={detail.workspace.cloudConfig}
+                onConfigure={() => setStep('trial')}
                 adapterMode={settings.adapterMode}
                 items={detail.items}
                 onRefresh={refreshBatch}

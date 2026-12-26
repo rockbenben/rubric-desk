@@ -1,5 +1,6 @@
 import { analyzeDecline } from '../server/declineAnalysis.js';
 import { confirmAction } from '../src/confirmAction.js';
+import { inputCoverage } from '../shared/inputCoverage.js';
 import { reviewTrends } from '../server/reviewTrends.js';
 import { dailyReviews } from '../server/engine/dailyReviews.js';
 import type { DailyReviews, ExamplePool, PriorityReview } from '../shared/learning.js';
@@ -39,7 +40,7 @@ import { compileQuestions, normalizeAnswer } from '../server/engine/questionBuil
 import { BatchRunner } from '../server/engine/batchRunner.js';
 import { LocalMockDecisionAdapter } from '../server/adapters/localMockAdapter.js';
 import { LocalDecisionAdapter } from '../server/adapters/localDecision.js';
-import { resolveModelId } from '../server/adapters/geminiDecision.js';
+import { modelHttpError, resolveModelId } from '../server/adapters/geminiDecision.js';
 import { resolveDecisionModel } from '../server/adapters/registry.js';
 import {
   buildRedactedSampleSnippets,
@@ -192,6 +193,31 @@ async function main() {
   assert.ok(Array.isArray(builtMultimodal.input));
   assert.equal(builtMultimodal.sentAttachments.length, 1);
   assert.ok(builtMultimodal.input.some((b) => b.type === 'image' && b.mime_type === 'image/png'));
+
+  const onlyImage = { ...items[0], ...imgPreview.items[0] };
+  const scan = { ...onlyImage, mimeType: 'application/pdf', primaryText: '-- 1 of 2 --\n\n-- 2 of 2 --',
+    attachments: [{ ...onlyImage.attachments[0], kind: 'pdf' as const, mimeType: 'application/pdf' }] };
+  const noText = { ...redactedConfig, includeTitle: false, includePrimaryText: false, selectedFields: [] };
+  assert.equal(inputCoverage([onlyImage, scan], redactedConfig).missing, 2);
+  assert.equal(inputCoverage([onlyImage, scan], { ...noText, includeAttachments: true }).missing, 0);
+  assert.equal(buildCloudPayload(onlyImage, noText).payloadText, '');
+  assert.equal(buildCloudPayload(scan, noText).input, '');
+  const onlyPixels = buildCloudPayload(onlyImage, { ...noText, includeAttachments: true });
+  assert.ok(Array.isArray(onlyPixels.input));
+  assert.deepEqual(onlyPixels.input.map(block => block.type), ['image']);
+  const longItem = { ...items[0], primaryText: '日常事项。'.repeat(900) + '末尾异常' };
+  const limited = { ...redactedConfig, maxTextChars: 3000 };
+  assert.deepEqual(inputCoverage([longItem], limited), { missing: 0, truncated: 1, longest: 4504 });
+  assert.ok(!buildCloudPayload(longItem, limited).payloadText.includes('末尾异常'));
+  assert.ok(buildCloudPayload(longItem, { ...limited, maxTextChars: 4504 }).payloadText.endsWith('末尾异常'));
+  const reversal = { ...longItem, primaryText: '初报异常' + '甲'.repeat(59992) + '复核结案' + '超出上限' };
+  assert.ok(!buildCloudPayload(reversal, limited).payloadText.includes('复核结案'));
+  assert.ok(buildCloudPayload(reversal, { ...limited, maxTextChars: 90000 }).payloadText.endsWith('复核结案'));
+  assert.equal(inputCoverage([reversal], { ...limited, maxTextChars: 90000 }).truncated, 1);
+  const boundary = { ...longItem, primaryText: '甲'.repeat(2994) + '13812345678', fields: { 摘要: '乙'.repeat(594) + 'hello@example.org' } };
+  const clipped = buildCloudPayload(boundary, { ...limited, selectedFields: ['摘要'] });
+  assert.doesNotMatch(clipped.payloadText, /138123|hello@/);
+  assert.ok(boundary.primaryText.endsWith('13812345678'));
 
   console.log('7. Checking Trial Run -> Batch Run -> Pause/Resume -> Incremental Skip -> Example Version Bump...');
   const trialOut = await runner.runTrial(ws.id, undefined, 2);
@@ -453,6 +479,7 @@ async function main() {
   assert.equal(isUnsupportedTemperatureError({ param: 'api_key' }, 'Invalid API key'), false);
 
   const refinerRequests: Array<{ path: string; auth: string; body: Record<string, unknown> }> = [];
+  const decisionFaults: string[] = [];
   const fakeRefinerServer = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (chunk) => {
@@ -541,6 +568,13 @@ async function main() {
       }
 
       if (req.url === '/local-decisions/v1/decisions') {
+        const fault = decisionFaults.shift();
+        if (fault === 'offline') return req.socket.destroy();
+        if (fault) {
+          res.writeHead(429, { 'Retry-After': '1' });
+          res.end(fault);
+          return;
+        }
         res.statusCode = 200;
         const questions = (body.questions || {}) as Record<string, { type: string }>;
         const answers: Record<string, unknown> = {};
@@ -782,6 +816,38 @@ async function main() {
       assert.equal(localTestRes.model, 'my-local-v1 (local)');
       assert.equal(localTestRes.sampleNoul, 0.91);
       assert.equal(refinerRequests[beforeLocalTest].auth, 'Bearer local-secret-token-9999');
+
+      const longError = modelHttpError('test', new Response(null, { status: 429 }),
+        JSON.stringify({ message: 'x'.repeat(400), details: [{ retryDelay: '6s' }] }));
+      assert.ok('retryAfter' in longError && longError.retryAfter === 6);
+      const recovery = settingsApp.db.createWorkspace('重试验收');
+      settingsApp.db.insertMaterialItems(recovery.id, raw.id, feedbackPreview.items.slice(0, 1));
+      settingsApp.db.createRule(recovery.id, presets.find(p => p.id === 'risk')!.rules[0]);
+      const retryRunner = settingsApp.runner;
+      const waits: string[] = [];
+      const unsubscribe = retryRunner.subscribe(event => {
+        if (event === 'state') waits.push(retryRunner.getSnapshot().quotaWait);
+      });
+      decisionFaults.push('offline', 'rate limited');
+      const beforeRetry = refinerRequests.length;
+      retryRunner.startBatch(recovery.id);
+      await retryRunner.waitForIdle();
+      unsubscribe();
+      assert.equal(refinerRequests.length - beforeRetry, 3);
+      assert.equal(retryRunner.getSnapshot().done, 1);
+      assert.ok(waits.some(text => text.includes('网络连接中断')));
+      assert.ok(waits.some(text => text.includes('429') && text.includes('1 秒')));
+      assert.equal(settingsApp.db.listDecisionResults(recovery.id).length, 1);
+      decisionFaults.push('Daily quota exceeded');
+      retryRunner.startBatch(recovery.id, 'force');
+      await retryRunner.waitForIdle();
+      assert.match(retryRunner.getSnapshot().stopReason ?? '', /配额/);
+      assert.equal(settingsApp.db.listMaterialItems(recovery.id)[0].status, 'pending');
+      const previousResult = settingsApp.db.listDecisionResults(recovery.id)[0];
+      retryRunner.startBatch(recovery.id);
+      await retryRunner.waitForIdle();
+      assert.equal(retryRunner.getSnapshot().done, 1);
+      assert.notEqual(settingsApp.db.listDecisionResults(recovery.id)[0].id, previousResult.id);
 
       // 6) Partial PUT /api/settings must preserve custom-URL provider key & normalize legacy gemini-decision-1
       const partialPut = await fetch(`${apiBase}/api/settings`, {
@@ -2486,6 +2552,17 @@ async function main() {
     const summaryRows = XLSX.utils.sheet_to_json<Record<string, string>>(parsedXlsx.Sheets['规则结论统计']);
     assert.ok(summaryRows[0]['结论项'].length <= 32767);
     assert.ok(summaryRows.some((r) => r['规则名称'] === '同名规则 #2'));
+    const duplicateBundle = {
+      items: [longItem], results: [], reviews: [],
+      rules: ['A', 'A', 'A #2'].map((name, index) => ({
+        ...collidingRules[index], name, key: ['A', 'A', 'A_2'][index],
+      })),
+    };
+    assert.deepEqual(Object.keys(JSON.parse(exportAsJson(duplicateBundle)).items[0].decisions), ['A', 'A_3', 'A_2']);
+    const duplicateBook = XLSX.read(exportAsXlsx(duplicateBundle), { type: 'buffer' });
+    const [headers] = XLSX.utils.sheet_to_json<string[]>(duplicateBook.Sheets['处理结果明细'], { header: 1 });
+    assert.equal(new Set(headers).size, 20);
+    assert.ok(exportAsCsv(duplicateBundle).includes('A #3（最终结论）'));
 
     // Batch media allowlist rejects unsupported image MIME types (BMP/HEIC/TIFF/SVG)
     for (const [fname, mime] of [
@@ -2919,6 +2996,21 @@ async function main() {
         'table_row',
       );
       assert.equal(multiCsvSplit.totalItems, 3);
+      const archive = '甲'.repeat(2998) + '13812345678' + '😀'.repeat(20000) + '末段风险';
+      const mixed = previewParse([
+        { name: 'empty.txt', content: '' },
+        { name: 'archive.txt', content: archive },
+        { name: 'scan.pdf', mimeType: 'application/pdf', content: '-- 1 of 1 --', base64Data: pdfBase64 },
+        { name: 'photo.png', mimeType: 'image/png', content: '', base64Data: 'YWJj' },
+      ], 'long_text');
+      const segments = mixed.items.slice(0, -2);
+      assert.equal(segments.map(item => item.primaryText).join(''), archive);
+      assert.ok(segments.every(item => item.primaryText.length <= 3000 && !/[\uD800-\uDBFF]$/.test(item.primaryText)));
+      assert.ok(segments[1].primaryText.startsWith('13812345678'));
+      assert.deepEqual(mixed.items.slice(-2).map(item => item.attachments[0].kind), ['pdf', 'image']);
+      const linked = scDb.insertMaterialItems(promoWs.id, ['empty', 'archive', 'scan', 'photo'], mixed.items);
+      assert.ok(linked.slice(0, -2).every(item => item.rawSourceId === 'archive'));
+      assert.deepEqual(linked.slice(-2).map(item => item.rawSourceId), ['scan', 'photo']);
 
       // 10) CSV formula neutralization & duplicate rule header deduplication
       const csvOut = exportAsCsv({
@@ -3000,6 +3092,10 @@ async function main() {
       assert.equal(typeof defaultBuilt.input, 'string');
       const optedInBuilt = buildCloudPayload(attItem, { ...attWs.cloudConfig, includeAttachments: true });
       assert.equal(optedInBuilt.sentAttachments.length, 1);
+      await assert.rejects(r2Runner.evaluateSingleItem({
+        workspaceId: attWs.id, item: onlyImage, rules: createdRules, cloudConfig: attWs.cloudConfig,
+        settings: r2Db.getSettings(), adapter: new LocalMockDecisionAdapter(), force: true, isTrial: true,
+      }), /原始附件/);
 
       // 2) Failed item -> trial succeeds -> incremental batch promotes status to 'done' and clears lastError
       const raw2 = r2Db.saveRawSource({

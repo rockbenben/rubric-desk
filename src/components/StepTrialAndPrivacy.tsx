@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { inputCoverage, MAX_BODY_CHARS } from '../../shared/inputCoverage';
 import type {
   CloudFieldConfig,
   CloudPayloadPreview,
@@ -22,7 +23,7 @@ interface Props {
 
 export const StepTrialAndPrivacy: React.FC<Props> = ({
   workspaceId,
-  cloudConfig,
+  cloudConfig: config,
   items,
   rules,
   results,
@@ -30,7 +31,7 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
   onUpdated,
   onNext,
 }) => {
-  const [config, setConfig] = useState<CloudFieldConfig>(cloudConfig);
+  const [saving, setSaving] = useState(false);
   const [selectedItemId, setSelectedItemId] = useState<string>(items[0]?.id || '');
   const [preview, setPreview] = useState<CloudPayloadPreview | null>(null);
   const [sampleSize, setSampleSize] = useState(Math.min(4, Math.max(1, items.length)));
@@ -43,9 +44,12 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
   const hasAnyAttachments = items.some((i) => i.attachments && i.attachments.length > 0);
   const pii = config.piiRedaction || { maskPhone: false, maskEmail: false, maskIdCard: false };
 
-  useEffect(() => {
-    setConfig(cloudConfig);
-  }, [cloudConfig]);
+  const coverage = inputCoverage(items, config);
+  const limits = Array.from(new Set([3000, 6000, 10000, 20000, MAX_BODY_CHARS, config.maxTextChars])).sort((a, b) => a - b);
+  const fitLimit = Math.min(MAX_BODY_CHARS, coverage.longest);
+  const clampedSize = Math.max(1, Math.min(10, items.length, Math.floor(sampleSize) || 1));
+  const trialItems = items.slice(0, clampedSize);
+  const trial = inputCoverage(trialItems, config);
 
   useEffect(() => {
     if (!selectedItemId && items[0]) setSelectedItemId(items[0].id);
@@ -67,7 +71,7 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
   }, [workspaceId, selectedItemId, items.length, rules.length]);
 
   const persistConfig = async (next: CloudFieldConfig) => {
-    setConfig(next);
+    setSaving(true);
     setError('');
     try {
       await api.updateCloudConfig(workspaceId, next);
@@ -75,6 +79,8 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
       await loadPreview(selectedItemId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -98,11 +104,11 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
   };
 
   const handleRunTrial = async () => {
-    const clampedSize = Math.max(1, Math.min(10, Math.max(1, items.length), Math.floor(sampleSize) || 1));
-    if (!preview) return;
-    if (preview.adapterMode === 'gemini' && !await confirmAction(
-      `将向 Gemini 发送最多 ${clampedSize} 条样本的所选字段、规则与示例，已勾选的附件会原样发送。确认试运行？`,
-    )) return;
+    if (!preview || saving || trial.missing) return;
+    const warnings = [];
+    if (trial.truncated) warnings.push(`${trial.truncated} 条样本的正文只取前 ${config.maxTextChars} 字，可能漏掉关键信息。`);
+    if (preview.adapterMode === 'gemini') warnings.push('将向 Gemini 发送所选字段、规则与示例，已勾选的附件会原样发送。');
+    if (warnings.length && !await confirmAction(`${warnings.join('\n')}\n确认试运行前 ${clampedSize} 条材料？`)) return;
     setSampleSize(clampedSize);
     setRunning(true);
     setError('');
@@ -140,7 +146,6 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
   };
 
   const ruleMap = new Map(rules.map((r) => [r.id, r]));
-  const trialItems = items.slice(0, sampleSize);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -165,7 +170,7 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
         </div>
 
         <div className="grid-2">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <fieldset disabled={saving || running} style={{ display: 'flex', flexDirection: 'column', gap: 12, margin: 0, padding: 0, border: 0, minWidth: 0 }}>
             <div>
               <label className="field-label">基础字段</label>
               <div className="row">
@@ -197,6 +202,37 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
                 )}
               </div>
             </div>
+
+            {config.includePrimaryText && (
+              <div className="row" style={{ fontSize: 13 }}>
+                <label className="row">
+                  每条正文上限
+                  <select className="select" style={{ width: 'auto' }} value={config.maxTextChars}
+                    onChange={(e) => persistConfig({ ...config, maxTextChars: Number(e.target.value) })}>
+                    {limits.map((limit) => <option key={limit} value={limit}>{limit} 字</option>)}
+                  </select>
+                </label>
+                {coverage.truncated > 0 && (
+                  <span role="status" style={{ color: 'var(--warn)' }}>
+                    共 {coverage.truncated} 条正文将截断，最长 {coverage.longest} 字。
+                    {coverage.longest > MAX_BODY_CHARS && '超过 60000 字的部分不会发送。可按章节重新导入，结合原文复核跨段结论。'}
+                  </span>
+                )}
+                {coverage.truncated > 0 && fitLimit > config.maxTextChars && (
+                  <button className="btn btn-sm" onClick={() => persistConfig({ ...config, maxTextChars: fitLimit })}>
+                    {fitLimit === coverage.longest ? '按最长正文设置' : '提高上限'}（{fitLimit} 字）
+                  </button>
+                )}
+                {coverage.longest > 20000 && (
+                  <span className="muted">上限对本工作区所有材料生效。长文会增加用量，发送前请检查预览和模型容量。</span>
+                )}
+              </div>
+            )}
+            {coverage.missing > 0 && (
+              <div role="status" style={{ color: 'var(--warn)', fontSize: 13 }}>
+                共 {coverage.missing} 条材料缺少可判断的内容。请检查正文设置，图片或扫描件需勾选发送附件或先提取文字。附件原样发送，不脱敏。
+              </div>
+            )}
 
             <div>
               <label className="field-label">发送前本地隐私脱敏（仅脱敏发往云端的内容）</label>
@@ -274,7 +310,7 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
                 </div>
               </div>
             )}
-          </div>
+          </fieldset>
 
           <div>
             <div className="space-between" style={{ marginBottom: 6 }}>
@@ -285,11 +321,12 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
                 className="select"
                 style={{ width: 'auto', maxWidth: 240 }}
                 value={selectedItemId}
+                disabled={saving}
                 onChange={(e) => setSelectedItemId(e.target.value)}
               >
-                {items.slice(0, 20).map((it) => (
+                {items.map((it, index) => (
                   <option key={it.id} value={it.id}>
-                    查看样本：{it.title}
+                    {index + 1}. {it.title}
                   </option>
                 ))}
               </select>
@@ -308,7 +345,8 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
           <div>
             <h3 className="card-title">先试运行几条样本，满意后再批量执行</h3>
             <p className="card-sub">
-              如果某条试运行判断与你预期一致或相反，可直接点击右侧「+ 正例 / + 反例」一键教给模型，再重新试运行验证。
+              试运行列表前 {trialItems.length} 条材料，切换预览不改变试运行范围。
+              {trial.missing > 0 && <span style={{ color: 'var(--warn)' }}>其中 {trial.missing} 条缺少内容，请先调整上方设置。</span>}
             </p>
           </div>
           <div className="row">
@@ -324,12 +362,12 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
             />
             <button
               className="btn btn-primary"
-              disabled={running || !preview || items.length === 0 || rules.length === 0}
+              disabled={saving || running || trial.missing > 0 || !preview || items.length === 0 || rules.length === 0}
               onClick={handleRunTrial}
             >
               {running ? '试运行中...' : '立即试运行'}
             </button>
-            <button className="btn btn-soft" onClick={onNext}>
+            <button className="btn btn-soft" disabled={saving} onClick={onNext}>
               进入批量执行 →
             </button>
           </div>

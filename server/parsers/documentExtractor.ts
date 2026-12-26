@@ -107,7 +107,7 @@ export async function extractRichFile(file: RawInputFile): Promise<RawInputFile>
   const parser = new PDFParse({ data: new Uint8Array(buffer) });
   try {
     const parsed = await parser.getText();
-    const extracted = (parsed.text || '').replace(/\n{3,}/g, '\n\n').trim();
+    const extracted = parsed.pages.map(page => page.text).join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
     const pageNote = parsed.total ? `（共 ${parsed.total} 页）` : '';
     return {
       ...file,

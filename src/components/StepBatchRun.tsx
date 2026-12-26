@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import type { AdapterMode, BatchRunProgress, MaterialItem } from '../../shared/types';
+import type { AdapterMode, BatchRunProgress, CloudFieldConfig, MaterialItem } from '../../shared/types';
+import { inputCoverage } from '../../shared/inputCoverage';
 import { api } from '../api';
 import { confirmAction } from '../confirmAction';
 
 interface Props {
   workspaceId: string;
   items: MaterialItem[];
+  cloudConfig: CloudFieldConfig;
+  onConfigure: () => void;
   adapterMode: AdapterMode;
   onRefresh: () => Promise<void>;
   onNext: () => void;
@@ -18,7 +21,7 @@ interface LogEntry {
   workspaceId?: string;
 }
 
-export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, adapterMode, onRefresh, onNext }) => {
+export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, cloudConfig, adapterMode, onConfigure, onRefresh, onNext }) => {
   const [state, setState] = useState<BatchRunProgress | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [error, setError] = useState('');
@@ -48,12 +51,19 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, adapterMode,
     return () => es.close();
   }, [onRefresh, workspaceId]);
 
+  const failed = items.filter((i) => i.status === 'failed' || i.status === 'blocked');
+  const coverage = inputCoverage(items, cloudConfig);
+  const retryCoverage = inputCoverage(failed, cloudConfig);
+
   const start = async (mode: BatchRunProgress['mode']) => {
+    const { missing, truncated } = mode === 'retry_failed' ? retryCoverage : coverage;
+    if (missing) return;
     const scope = mode === 'force' ? `重新处理全部 ${items.length} 条材料，包括已完成的条目`
       : mode === 'retry_failed' ? '重新处理失败或被拦截的条目' : '增量处理，复用输入、引擎和规则均未变的结果';
-    if (adapterMode === 'gemini' && !await confirmAction(
-      `将向 Gemini 发送所选字段、规则与示例，已勾选的附件会原样发送。\n${scope}。确认继续？`,
-    )) return;
+    const warnings = [];
+    if (truncated) warnings.push(`${truncated} 条材料的正文只取前 ${cloudConfig.maxTextChars} 字，可能漏掉关键信息。`);
+    if (adapterMode === 'gemini') warnings.push('将向 Gemini 发送所选字段、规则与示例，已勾选的附件会原样发送。');
+    if (warnings.length && !await confirmAction(`${warnings.join('\n')}\n${scope}。确认继续？`)) return;
     setError('');
     try {
       await api.startBatch(workspaceId, mode, adapterMode);
@@ -82,7 +92,7 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, adapterMode,
   const pct = scopedState && scopedState.total > 0 ? Math.min(100, Math.round((processed / scopedState.total) * 100)) : 0;
 
   const doneInDb = items.filter((i) => i.status === 'done').length;
-  const failedInDb = items.filter((i) => i.status === 'failed' || i.status === 'blocked').length;
+  const cannotRunAll = isActive || items.length === 0 || coverage.missing > 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -99,14 +109,21 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, adapterMode,
           </button>
         </div>
 
+        {(coverage.missing > 0 || coverage.truncated > 0) && (
+          <div className="row" role="status" style={{ marginBottom: 12, color: 'var(--warn)', fontSize: 13 }}>
+            {coverage.missing > 0 && <span>{coverage.missing} 条材料未包含可判断的内容，请检查正文与附件授权。</span>}
+            {coverage.truncated > 0 && <span>{coverage.truncated} 条材料的正文只取前 {cloudConfig.maxTextChars} 字。</span>}
+            <button className="btn btn-sm" onClick={onConfigure}>返回第 3 步调整</button>
+          </div>
+        )}
         <div className="row" style={{ marginBottom: 16 }}>
-          <button className="btn btn-primary" disabled={isActive || items.length === 0} onClick={() => start('incremental')}>
+          <button className="btn btn-primary" disabled={cannotRunAll} onClick={() => start('incremental')}>
             开始增量批量处理（跳过已完成）
           </button>
-          <button className="btn" disabled={isActive || failedInDb === 0} onClick={() => start('retry_failed')}>
-            仅重试失败/拦截条目（{failedInDb}）
+          <button className="btn" disabled={isActive || failed.length === 0 || retryCoverage.missing > 0} onClick={() => start('retry_failed')}>
+            仅重试失败/拦截条目（{failed.length}）
           </button>
-          <button className="btn" disabled={isActive || items.length === 0} onClick={() => start('force')}>
+          <button className="btn" disabled={cannotRunAll} onClick={() => start('force')}>
             全部强制重跑
           </button>
           {isRunning && isSameWorkspace && (
@@ -143,10 +160,10 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, adapterMode,
                   : scopedState?.status === 'stopping'
                     ? '正在停止'
                     : scopedState && scopedState.total > 0 && processed >= scopedState.total
-                      ? '已完成'
-                      : '空闲'}
+                      ? (scopedState.failed || scopedState.blocked ? '已结束，有未成功的材料' : '已完成')
+                      : scopedState?.stopReason || (scopedState?.total ? '已停止，可继续增量处理' : '空闲')}
             {scopedState?.currentItemTitle ? ` · 当前处理：${scopedState.currentItemTitle}` : ''}
-            {scopedState?.quotaWait ? ` · 限流等待：${scopedState.quotaWait}` : ''}
+            {scopedState?.quotaWait && scopedState.status === 'running' ? ` · ${scopedState.quotaWait}` : ''}
           </span>
           <span className="muted">
             本次进度：{processed} / {scopedState?.total || items.length} ({pct}%)

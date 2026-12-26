@@ -7,8 +7,11 @@ import type {
   SplitMode,
 } from '../../shared/types.js';
 import { subtitleParser } from './subtitleParser.js';
+import { needsOriginal } from '../../shared/inputCoverage.js';
+import { safePrefix } from '../engine/payloadBuilder.js';
 
 export interface ParsedDraftItem {
+  sourceIndex?: number;
   sourceKind: SourceKind;
   sourcePath: string;
   mimeType: string;
@@ -99,6 +102,31 @@ function splitTextByMode(
 ): ParsedDraftItem[] {
   const clean = text.replace(/\r\n/g, '\n').trim();
   if (!clean) return [];
+
+  if (mode === 'long_text') {
+    const chunks: ParsedDraftItem[] = [];
+    const name = sourcePath.split(/[\\/]/).pop() || '正文';
+    for (let start = 0; start < clean.length;) {
+      let end = Math.min(start + 3000, clean.length);
+      if (end < clean.length) {
+        const window = clean.slice(start, end + 256);
+        const boundary = Math.max(window.lastIndexOf('\n', 2999), window.lastIndexOf('。', 2999),
+          window.lastIndexOf('. ', 2999), window.lastIndexOf('！', 2999), window.lastIndexOf('？', 2999));
+        const limit = boundary >= 1500 ? boundary + 1 : 3000;
+        const prefix = safePrefix(window, limit, { maskEmail: true, maskPhone: true, maskIdCard: true });
+        end = start + (prefix.length || limit);
+      }
+      const primaryText = clean.slice(start, end);
+      if (primaryText.trim()) {
+        const part = chunks.length + 1;
+        chunks.push({ sourceKind, sourcePath, mimeType, primaryText,
+          title: clean.length > 3000 ? `${name} · 第 ${part} 段` : name,
+          fields: { 来源文件: sourcePath, 片段序号: String(part) }, attachments: [] });
+      }
+      start = end;
+    }
+    return chunks;
+  }
 
   if (mode === 'whole_document') {
     const firstLine = clean.split('\n').find((l) => l.trim()) || sourcePath;
@@ -428,10 +456,11 @@ const folderCollectionParser: MaterialParser = {
   parse(files, splitMode) {
     const mode = splitMode === 'auto' ? 'whole_document' : splitMode;
     const all: ParsedDraftItem[] = [];
-    for (const f of files) {
+    for (const [sourceIndex, f] of files.entries()) {
+      const firstItem = all.length;
       const pathLabel = f.relativePath || f.name;
       const mime = f.mimeType || 'text/plain';
-      if (mode === 'whole_document') {
+      if (mode === 'whole_document' || needsOriginal({ mimeType: mime, primaryText: f.content })) {
         all.push({
           sourceKind: f.kind ?? 'folder_entry',
           sourcePath: pathLabel,
@@ -456,6 +485,7 @@ const folderCollectionParser: MaterialParser = {
       } else {
         all.push(...splitTextByMode(f.content, mode, pathLabel, f.kind ?? 'folder_entry', mime));
       }
+      for (let i = firstItem; i < all.length; i++) all[i].sourceIndex = sourceIndex;
     }
     return all;
   },
@@ -521,7 +551,8 @@ const multimodalSingleFileParser: MaterialParser = {
     const f = files[0];
     const mime = f.mimeType || 'application/octet-stream';
     const kind = mime.startsWith('image/') ? 'image' : 'pdf';
-    if (kind === 'pdf' && splitMode !== 'auto' && splitMode !== 'whole_document' && f.content.trim()) {
+    if (kind === 'pdf' && splitMode !== 'auto' && splitMode !== 'whole_document' &&
+        !needsOriginal({ mimeType: mime, primaryText: f.content })) {
       const splitItems = splitTextByMode(f.content, splitMode, f.relativePath || f.name, f.kind ?? 'file', mime);
       if (splitItems.length > 0) return splitItems;
     }
@@ -557,6 +588,7 @@ const SPLIT_MODE_OPTIONS: Array<{ value: SplitMode; label: string }> = [
   { value: 'paragraph', label: '按空行段落拆分' },
   { value: 'line', label: '按每一行拆分' },
   { value: 'whole_document', label: '每个文件作为一整条' },
+  { value: 'long_text', label: '长文分段（每段最多 3000 字）' },
 ];
 
 export function registerParser(parser: MaterialParser): void {
@@ -583,13 +615,16 @@ export function previewParse(files: RawInputFile[], splitMode: SplitMode = 'auto
     (a, b) => b.score - a.score,
   );
   const isSubtitle = ranked[0].parser === subtitleParser;
-  const manualTextSplit = isSubtitle && splitMode !== 'auto' && splitMode !== 'subtitle_cue';
+  const manualTextSplit = (isSubtitle && splitMode !== 'auto' && splitMode !== 'subtitle_cue') ||
+    (splitMode === 'long_text' && ranked[0].parser !== multimodalSingleFileParser);
   const chosen = manualTextSplit
     ? (validFiles.length > 1 ? folderCollectionParser : textMarkdownParser)
     : ranked[0].parser;
   const detection = chosen.detect(validFiles);
   const effectiveMode = splitMode === 'auto' ? detection.recommendedSplitMode : splitMode;
   const items = chosen.parse(validFiles, effectiveMode);
+  const originalIndices = validFiles.map(file => files.indexOf(file));
+  for (const item of items) item.sourceIndex = originalIndices[item.sourceIndex ?? 0];
 
   const fieldSet = new Set<string>();
   for (const item of items) {
@@ -599,11 +634,11 @@ export function previewParse(files: RawInputFile[], splitMode: SplitMode = 'auto
   return {
     detectedStructure: detection.structure,
     structureLabel: detection.label,
-    confidenceNote: detection.note,
+    confidenceNote: effectiveMode === 'long_text' ? '按原文顺序分段，优先在换行或句末断开。' : detection.note,
     recommendedSplitMode: detection.recommendedSplitMode,
     appliedSplitMode: effectiveMode,
     availableSplitModes: SPLIT_MODE_OPTIONS.filter(({ value }) =>
-      isSubtitle ? ['auto', 'subtitle_cue', 'whole_document', 'paragraph', 'line', 'heading'].includes(value)
+      isSubtitle ? ['auto', 'subtitle_cue', 'whole_document', 'paragraph', 'line', 'heading', 'long_text'].includes(value)
         : value !== 'subtitle_cue'),
     detectedFields: Array.from(fieldSet),
     totalItems: items.length,

@@ -1,5 +1,6 @@
 import { conflicts, reservedMessage } from './engine/holdout.js';
 import { releaseIssue } from '../shared/release.js';
+import { textLimit } from '../shared/inputCoverage.js';
 import { hasRealDecisionEngine, resolveDecisionModel } from './adapters/registry.js';
 import { resolveModelId } from './adapters/geminiDecision.js';
 import { backtestRouter } from './backtest.js';
@@ -414,7 +415,7 @@ export async function createApp(dbPath?: string) {
         ? raw.selectedFields.filter((f): f is string => typeof f === 'string')
         : ws.cloudConfig.selectedFields,
       maxTextChars: Number.isFinite(rawMax)
-        ? Math.max(200, Math.min(20000, Math.floor(rawMax)))
+        ? textLimit(Math.max(200, rawMax))
         : ws.cloudConfig.maxTextChars,
       piiRedaction:
         raw.piiRedaction && typeof raw.piiRedaction === 'object'
@@ -502,8 +503,7 @@ export async function createApp(dbPath?: string) {
         }),
       );
 
-      const primaryRawId = rawRecords[0]?.id || 'raw_unknown';
-      const createdItems = db.insertMaterialItems(ws.id, primaryRawId, preview.items);
+      const createdItems = db.insertMaterialItems(ws.id, rawRecords.map(record => record.id), preview.items);
 
       const nextSelectedFields =
         ws.cloudConfig.selectedFields.length > 0

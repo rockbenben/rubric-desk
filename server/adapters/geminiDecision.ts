@@ -41,6 +41,25 @@ export function parseRetryDelaySeconds(message: string): number | null {
   return Number.isFinite(val) ? val : null;
 }
 
+export function modelHttpError(provider: string, response: Response, body: string) {
+  if (isDailyQuotaError(response.status, body)) {
+    return new DailyQuotaReachedError('模型今日配额已用完，配额重置后可继续增量处理。');
+  }
+  const header = response.headers.get('retry-after')?.trim();
+  const seconds = header && /^\d+$/.test(header) ? Number(header)
+    : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
+  const fromBody = parseRetryDelaySeconds(body);
+  const retryAfter = Number.isFinite(seconds) && seconds >= 0 ? Math.max(seconds, fromBody ?? 0) : fromBody;
+  return Object.assign(new Error(`${provider}错误 (HTTP ${response.status}): ${body.slice(0, 300)}`), {
+    status: response.status, retryAfter,
+  });
+}
+
+export function isNetworkError(error: unknown): boolean {
+  return error instanceof Error && !('status' in error) &&
+    (error.name === 'TimeoutError' || /timeout|timed out|fetch failed|terminated|ECONNRESET|ENOTFOUND/i.test(error.message));
+}
+
 export function detectSafetyError(message: string): string | null {
   const low = message.toLowerCase();
   for (const code of ['safety', 'prohibited_content', 'blocklist', 'image_safety', 'content_blocked']) {
@@ -54,13 +73,13 @@ export function detectSafetyError(message: string): string | null {
 export function isRateLimitError(status: number, message: string): boolean {
   if (status === 429) return true;
   const low = message.toLowerCase();
-  return ['429', 'resource_exhausted', 'rate limit', 'ratelimit', 'quota'].some((s) => low.includes(s));
+  return (!status && /\b429\b/.test(low)) || ['resource_exhausted', 'rate limit', 'ratelimit', 'quota'].some((s) => low.includes(s));
 }
 
 export function isDailyQuotaError(status: number, message: string): boolean {
   if (!isRateLimitError(status, message)) return false;
   const low = message.toLowerCase();
-  return ['per day', 'per_day', 'requests per day', 'daily', 'rpd'].some((s) => low.includes(s));
+  return /per[ _-]?day|daily|\brpd\b/.test(low);
 }
 
 export interface TokenReservation {
@@ -259,14 +278,7 @@ export class GeminiDecisionAdapter implements DecisionModelAdapter {
     if (!resp.ok) {
       const safety = detectSafetyError(rawText);
       if (safety) throw new SafetyBlockedError(safety);
-      if (isDailyQuotaError(resp.status, rawText)) {
-        throw new DailyQuotaReachedError(`触发每日配额上限 (HTTP ${resp.status}): ${rawText.slice(0, 200)}`);
-      }
-      const err = new Error(`Gemini Decisions API 错误 (HTTP ${resp.status}): ${rawText.slice(0, 300)}`) as Error & {
-        status?: number;
-      };
-      err.status = resp.status;
-      throw err;
+      throw modelHttpError('Gemini Decisions API ', resp, rawText);
     }
 
     let data: {

@@ -680,8 +680,9 @@ export class WorkbenchDB {
 
   insertMaterialItems(
     workspaceId: string,
-    rawSourceId: string,
+    sourceIds: string | string[],
     items: Array<{
+      sourceIndex?: number;
       sourceKind: MaterialItem['sourceKind'];
       sourcePath: string;
       mimeType: string;
@@ -700,6 +701,7 @@ export class WorkbenchDB {
     const created: MaterialItem[] = [];
 
     for (const item of items) {
+      const rawSourceId = typeof sourceIds === 'string' ? sourceIds : sourceIds[item.sourceIndex ?? 0];
       order += 1;
       const id = uid('item');
       const contentHash = sha256(
@@ -799,6 +801,11 @@ export class WorkbenchDB {
       lastError,
       itemId,
     ]);
+  }
+
+  beginRerun(itemId: string, signature: string): void {
+    this.exec("UPDATE decision_results SET input_signature = '' WHERE item_id = ? AND input_signature = ?", [itemId, signature]);
+    this.updateItemStatus(itemId, 'pending');
   }
 
   listRules(workspaceId: string, enabledOnly = false): DecisionRule[] {

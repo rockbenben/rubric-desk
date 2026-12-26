@@ -157,11 +157,6 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
       return;
     }
     if (pendingDrop.file) {
-      if (record) {
-        setText('');
-        setImage(undefined);
-        setRecord(undefined);
-      }
       void attach(pendingDrop.file);
       requestAnimationFrame(() => field.current?.focus());
     }
@@ -178,7 +173,6 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
     requestAnimationFrame(() => field.current?.focus());
   };
   const attach = async (f: File) => {
-    setError('');
     try {
       let kind = classifyQuickFile({ name: f.name, type: f.type, size: f.size });
       if (kind.kind === 'needs_sniff') {
@@ -199,20 +193,38 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
           setError('该文本文件为空，请重新选择。');
           return;
         }
+        if (record) {
+          setImage(undefined);
+          setRecord(undefined);
+        }
+        setError('');
         setText(decoded.text);
         return;
       }
       if (kind.kind !== 'image') return;
       const imageMime = kind.mimeType;
       const reader = new FileReader();
-      reader.onload = () => {
+      reader.onload = async () => {
         const raw = String(reader.result || '');
         const comma = raw.indexOf(',');
         if (comma < 0) {
           setError('无法读取图片，请重新选择。');
           return;
         }
-        setImage(`data:${imageMime};base64,${raw.slice(comma + 1)}`);
+        const preview = new Image();
+        preview.src = `data:${imageMime};base64,${raw.slice(comma + 1)}`;
+        try {
+          await preview.decode();
+        } catch {
+          setError('无法解码图片，请检查文件是否损坏或重新选择图片。');
+          return;
+        }
+        if (record) {
+          setText('');
+          setRecord(undefined);
+        }
+        setError('');
+        setImage(preview.src);
       };
       reader.onerror = () => setError('无法读取图片，请重新选择。');
       reader.readAsDataURL(f);

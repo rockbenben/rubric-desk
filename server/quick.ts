@@ -6,7 +6,7 @@ import { uid, type WorkbenchDB } from './db.js';
 import { createAdapter, resolveDecisionModel } from './engine/batchRunner.js';
 import { applyLocalPiiRedaction } from './engine/payloadBuilder.js';
 import { compileQuestions, normalizeAnswer } from './engine/questionBuilder.js';
-import { MAX_QUESTIONS_PER_BATCH } from './adapters/geminiDecision.js';
+import { DailyQuotaReachedError, isNetworkError, MAX_QUESTIONS_PER_BATCH, parseRetryDelaySeconds } from './adapters/geminiDecision.js';
 import { QUICK_MAX_IMAGE_BYTES, QUICK_MAX_TEXT_BYTES } from '../shared/inputLimits.js';
 
 const redact = (text: string) =>
@@ -96,6 +96,18 @@ export function quickRouter(db: WorkbenchDB) {
       db.saveQuick(record);
       res.status(201).json(record);
     } catch (error) {
+      if (isNetworkError(error)) {
+        return res.status(503).json({ error: '模型连接中断或超时，请检查网络后重新判断。' });
+      }
+      if (error instanceof DailyQuotaReachedError) {
+        return res.status(429).json({ error: '模型今日配额已用完，请在配额重置后重试。' });
+      }
+      if (error instanceof Error && 'status' in error && error.status === 429) {
+        const delay = 'retryAfter' in error && typeof error.retryAfter === 'number'
+          ? error.retryAfter : parseRetryDelaySeconds(error.message);
+        const retry = delay === null ? '稍后' : ` ${Math.ceil(delay)} 秒后`;
+        return res.status(429).json({ error: `模型服务已限流（HTTP 429），请${retry}重试。` });
+      }
       res.status(400).json({ error: error instanceof Error ? error.message : '判断失败，请重试。' });
     }
   });

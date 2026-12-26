@@ -10,14 +10,24 @@ function xlsxCellText(value: string): string {
   return value.slice(0, XLSX_MAX_CELL_CHARS - XLSX_TRUNCATED_SUFFIX.length) + XLSX_TRUNCATED_SUFFIX;
 }
 
-function uniqueRuleLabels(rules: DecisionRule[]): string[] {
-  const seen = new Map<string, number>();
-  return rules.map((rule) => {
-    const base = rule.name || rule.key || '规则';
-    const count = (seen.get(base) || 0) + 1;
-    seen.set(base, count);
-    return count === 1 ? base : `${base} #${count}`;
+function uniqueNames(names: string[], separator: string): string[] {
+  const used = new Set<string>();
+  const reserved = new Set(names);
+  return names.map(base => {
+    let name = base;
+    let suffix = 2;
+    if (used.has(name)) {
+      do {
+        name = `${base}${separator}${suffix++}`;
+      } while (used.has(name) || reserved.has(name));
+    }
+    used.add(name);
+    return name;
   });
+}
+
+function uniqueRuleLabels(rules: DecisionRule[]): string[] {
+  return uniqueNames(rules.map(rule => rule.name || rule.key || '规则'), ' #');
 }
 
 function csvEscape(value: string): string {
@@ -192,14 +202,11 @@ export function exportAsJson(bundle: ExportBundle): string {
   const reviewMap = new Map<string, HumanReview>();
   for (const rev of reviews) reviewMap.set(`${rev.itemId}:${rev.ruleId}`, rev);
 
+  const exportKeys = uniqueNames(rules.map(rule => rule.key || rule.id), '_');
   const records = items.map((item) => {
-    const decisions: Record<string, unknown> = {};
-    const seenKeys = new Map<string, number>();
-    for (const rule of rules) {
-      const baseKey = rule.key || rule.id;
-      const count = (seenKeys.get(baseKey) || 0) + 1;
-      seenKeys.set(baseKey, count);
-      const exportKey = count === 1 ? baseKey : `${baseKey}_${count}`;
+    const decisions: Record<string, unknown> = Object.create(null);
+    for (const [index, rule] of rules.entries()) {
+      const exportKey = exportKeys[index];
       const res = resultMap.get(`${item.id}:${rule.id}`);
       const rev = reviewMap.get(`${item.id}:${rule.id}`);
       decisions[exportKey] = {

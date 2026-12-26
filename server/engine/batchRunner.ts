@@ -8,10 +8,12 @@ import type {
   MaterialItem,
 } from '../../shared/types.js';
 import { sha256, type WorkbenchDB } from '../db.js';
+import { inputCoverage } from '../../shared/inputCoverage.js';
 import type { DecisionModelAdapter } from '../adapters/base.js';
 import {
   DailyQuotaReachedError,
   isRateLimitError,
+  isNetworkError,
   MAX_QUESTIONS_PER_BATCH,
   parseRetryDelaySeconds,
   QuotaRateLimiter,
@@ -29,6 +31,8 @@ export class BatchRunner {
   private status: BatchRunProgress['status'] = 'idle';
   private mode: BatchRunProgress['mode'] = 'incremental';
   private paused = false;
+  private retryUntil = 0;
+  private retryReason = '';
   private stopRequested = false;
   private pauseResolvers: Array<() => void> = [];
   private listeners = new Set<RunnerEventListener>();
@@ -93,8 +97,10 @@ export class BatchRunner {
   }
 
   getSnapshot(): BatchRunProgress {
+    const seconds = Math.ceil((this.retryUntil - Date.now()) / 1000);
     return {
       ...this.progress,
+      quotaWait: seconds > 0 ? `${this.retryReason}，${seconds} 秒后自动重试` : this.progress.quotaWait,
       status: this.status,
       usage: { ...this.progress.usage },
     };
@@ -140,16 +146,15 @@ export class BatchRunner {
     return true;
   }
 
-  private async interruptibleSleep(seconds: number): Promise<boolean> {
-    let remainingMs = Math.max(0, seconds * 1000);
-    while (remainingMs > 0) {
+  private async waitForRetry(): Promise<void> {
+    while (true) {
       await this.waitIfPaused();
-      if (this.stopRequested) return false;
-      const step = Math.min(remainingMs, 400);
-      await new Promise((r) => setTimeout(r, step));
-      remainingMs -= step;
+      if (this.stopRequested) throw new Error('CANCELLED');
+      const remaining = this.retryUntil - Date.now();
+      if (remaining <= 0) return;
+      this.emitState();
+      await new Promise((r) => setTimeout(r, Math.min(remaining, 400)));
     }
-    return true;
   }
 
   async evaluateSingleItem(params: {
@@ -168,10 +173,14 @@ export class BatchRunner {
     inputTokens: number;
   }> {
     const { workspaceId, item, rules, cloudConfig, settings, adapter, force, isTrial, rateLimiter } = params;
+    if (inputCoverage([item], cloudConfig).missing) {
+      throw new Error('没有可判断的内容，请检查发送字段。图片和扫描件需要勾选发送原始附件。');
+    }
     const { input: cloudInput } = buildCloudPayload(item, cloudConfig);
     const modelId = resolveDecisionModel(settings);
     const inputSignature = sha256(JSON.stringify([adapter.id, modelId, cloudConfig, cloudInput]));
     const existingVersions = this.db.getEvaluatedRuleVersions(item.id, inputSignature);
+    if (force && !isTrial && existingVersions.size) this.db.beginRerun(item.id, inputSignature);
     const targetRules = force
       ? rules
       : rules.filter((r) => existingVersions.get(r.id) !== r.version);
@@ -295,7 +304,7 @@ export class BatchRunner {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (params.isBatch) {
-        await this.waitIfPaused();
+        await this.waitForRetry();
         if (this.stopRequested || params.signal?.aborted) throw new Error('CANCELLED');
       }
 
@@ -314,28 +323,28 @@ export class BatchRunner {
           throw err;
         }
         const message = err instanceof Error ? err.message : String(err);
-        const status = (err as { status?: number }).status ?? 0;
+        const { status = 0, retryAfter } = (err ?? {}) as { status?: number; retryAfter?: number };
         const rateLimited = isRateLimitError(status, message);
-        const serverErr =
-          [500, 502, 503, 504].includes(status) || /(500|502|503|504|timeout|fetch failed)/i.test(message);
+        const networkError = isNetworkError(err);
+        const serverErr = [408, 500, 502, 503, 504].includes(status) || networkError;
 
-        if (attempt < maxAttempts && (rateLimited || serverErr)) {
-          let waitSec = serverDelay;
-          if (rateLimited) {
-            const parsed = parseRetryDelaySeconds(message);
-            waitSec =
-              parsed !== null
-                ? Math.max(5, Math.min(90, parsed))
-                : rateDelays[Math.min(attempt - 1, rateDelays.length - 1)];
-            params.rateLimiter?.notifyRateLimited(waitSec);
-            this.log(`触发速率限制 (429)，第 ${attempt}/${maxAttempts} 次重试前冷却 ${waitSec}s...`, 'warn');
-          } else {
-            serverDelay *= 2;
-            this.log(`网络或服务端临时波动，第 ${attempt}/${maxAttempts} 次重试前等待 ${waitSec}s...`, 'warn');
+        if (rateLimited || serverErr) {
+          const reason = rateLimited ? '模型限流 (429)' : networkError ? '网络连接中断或超时' : `模型服务暂不可用 (HTTP ${status})`;
+          const fallback = rateLimited ? rateDelays[Math.min(attempt - 1, rateDelays.length - 1)] : serverDelay;
+          const waitSec = Math.max(1, Math.ceil(retryAfter ?? parseRetryDelaySeconds(message) ?? fallback));
+          const until = Date.now() + waitSec * 1000;
+          if (params.isBatch && until > this.retryUntil) {
+            this.retryUntil = until;
+            this.retryReason = reason;
           }
+          if (attempt === maxAttempts || (!params.isBatch && waitSec > 90)) {
+            const next = networkError ? '请检查网络，恢复后重试' : `请在 ${waitSec} 秒后重试`;
+            throw new Error(`${reason}，已尝试 ${attempt} 次，${next}。`);
+          }
+          if (!rateLimited) serverDelay *= 2;
           if (params.isBatch) {
-            const ok = await this.interruptibleSleep(waitSec);
-            if (!ok) throw new Error('CANCELLED');
+            params.rateLimiter?.notifyRateLimited(waitSec);
+            this.log(`${reason}，等待 ${waitSec} 秒后重试（第 ${attempt}/${maxAttempts - 1} 次）。`, 'warn');
           } else {
             await new Promise((r) => setTimeout(r, waitSec * 1000));
           }
@@ -405,6 +414,7 @@ export class BatchRunner {
       this.paused = false;
       this.stopRequested = false;
       this.batchAbortController = null;
+      this.retryUntil = 0;
       this.progress.currentItemTitle = '';
       this.progress.quotaWait = '';
       this.emitState();
@@ -490,7 +500,8 @@ export class BatchRunner {
             }
           } catch (err) {
             if (err instanceof DailyQuotaReachedError) {
-              this.stopRequested = true;
+              this.progress.stopReason = err.message;
+              this.stop();
               this.log(err.message, 'error');
               this.db.updateItemStatus(item.id, 'pending', err.message);
               return;

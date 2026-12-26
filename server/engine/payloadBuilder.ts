@@ -1,3 +1,4 @@
+import { needsOriginal, textLimit } from '../../shared/inputCoverage.js';
 import type {
   AdapterMode,
   CloudFieldConfig,
@@ -15,6 +16,22 @@ export const canonical = (text: string) => applyLocalPiiRedaction(text, {
 const PHONE_RE = /(?<!\d)(?:(?:\+?86[-\s]?)?1[3-9]\d{9})(?!\d)/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const ID_CARD_RE = /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g;
+
+export function safePrefix(text: string, limit: number, cfg?: PiiRedactionConfig) {
+  if (text.length <= limit) return text;
+  const patterns = [cfg?.maskPhone && PHONE_RE, cfg?.maskEmail && EMAIL_RE, cfg?.maskIdCard && ID_CARD_RE];
+  for (const pattern of patterns) {
+    if (!pattern) continue;
+    for (const match of text.matchAll(pattern)) {
+      if (match.index >= limit) break;
+      if (match.index + match[0].length > limit) {
+        limit = match.index;
+        break;
+      }
+    }
+  }
+  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+}
 
 export function applyLocalPiiRedaction(
   text: string,
@@ -96,26 +113,25 @@ export function buildCloudPayload(
     const val = (item.fields[key] || '').trim();
     if (!val) continue;
     if (selectedSet.has(key)) {
-      lines.push(`${key}：${val.slice(0, 600)}`);
+      lines.push(`${key}：${safePrefix(val, 600, config.piiRedaction)}`);
       sentFieldNames.push(`字段:${key}`);
     } else {
       localOnlyFieldNames.push(`字段:${key}`);
     }
   }
 
-  if (config.includePrimaryText && item.primaryText.trim()) {
-    const rawMax = Number(config.maxTextChars);
-    const maxChars = Math.max(200, Math.min(20000, Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 3000));
-    lines.push(`正文内容：\n${item.primaryText.trim().slice(0, maxChars)}`);
+  if (config.includePrimaryText && item.primaryText.trim() && !needsOriginal(item)) {
+    const maxChars = textLimit(config.maxTextChars);
+    lines.push(`正文内容：\n${safePrefix(item.primaryText.trim(), maxChars, config.piiRedaction)}`);
     sentFieldNames.push('正文内容 (primaryText)');
   } else {
     localOnlyFieldNames.push('正文内容 (primaryText)');
   }
 
-  const rawJoined = lines.join('\n').trim() || `标题：${item.title || item.id}`;
+  const rawJoined = lines.join('\n').trim();
   const redacted = applyLocalPiiRedaction(rawJoined, config.piiRedaction);
 
-  const blocks: ContentBlock[] = [{ type: 'text', text: redacted.text }];
+  const blocks: ContentBlock[] = redacted.text ? [{ type: 'text', text: redacted.text }] : [];
   const sentAttachments: Array<{ name: string; kind: string; mimeType: string; size: number }> = [];
   const attachments = item.attachments || [];
 
@@ -146,7 +162,7 @@ export function buildCloudPayload(
     }
   }
 
-  const input: string | ContentBlock[] = blocks.length > 1 ? blocks : redacted.text;
+  const input: string | ContentBlock[] = sentAttachments.length ? blocks : redacted.text;
 
   return {
     payloadText: redacted.text,

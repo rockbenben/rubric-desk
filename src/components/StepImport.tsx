@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { MAX_BODY_CHARS } from '../../shared/inputCoverage';
 import type { MaterialItem, ParsePreviewResult, RawInputFile, RawSourceRecord, SplitMode } from '../../shared/types';
 import {
   API_BODY_LIMIT_BYTES,
@@ -537,6 +538,20 @@ export const StepImport: React.FC<Props> = ({
               </button>
             </div>
           </div>
+
+          {['long_text', 'paragraph', 'heading'].includes(preview.appliedSplitMode) && preview.totalItems > 1 ? (
+            <div className="row" role="status">
+              各段独立判断。需要对照前后文时，按整篇导入并在第 3 步调整正文上限（最多 {MAX_BODY_CHARS} 字）。
+              <button className="btn btn-sm" disabled={ingesting || loading} onClick={() => handleSplitChange('whole_document')}>预览整篇判断</button>
+            </div>
+          ) : preview.items.some(item => item.primaryText.length > 20000) && (
+            <div className="row" role="status">
+              {preview.items.some(item => item.primaryText.length > MAX_BODY_CHARS)
+                ? '单条正文超过 60000 字，整篇判断会截断后文。'
+                : '需要关联前后文时，请保留整篇，并在第 3 步将上限调至最长正文。分段后各段独立判断。'}
+              <button className="btn btn-sm" disabled={ingesting || loading} onClick={() => handleSplitChange('long_text')}>预览长文分段</button>
+            </div>
+          )}
 
           {preview.detectedFields.length > 0 && (
             <div className="pill-list" style={{ marginBottom: 12 }}>

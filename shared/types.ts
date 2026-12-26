@@ -12,6 +12,7 @@ export type DetectedStructure =
 
 export type SplitMode =
   | 'auto'
+  | 'long_text'
   | 'table_row'
   | 'json_record'
   | 'subtitle_cue'
@@ -290,6 +291,7 @@ export interface BatchRunProgress {
   inputTokens: number;
   currentItemTitle: string;
   quotaWait: string;
+  stopReason?: string;
   startedAt: string;
   usage: UsageSnapshot;
 }

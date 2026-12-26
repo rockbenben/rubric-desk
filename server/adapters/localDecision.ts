@@ -1,4 +1,5 @@
 import type { ContentBlock, ModelId } from '../../shared/types.js';
+import { modelHttpError } from './geminiDecision.js';
 import type {
   AdapterCallResult,
   AdapterTestResult,
@@ -64,11 +65,7 @@ export class LocalDecisionAdapter implements DecisionModelAdapter {
 
     const rawText = await resp.text();
     if (!resp.ok) {
-      const err = new Error(
-        `本地判断模型接口错误 (HTTP ${resp.status}): ${rawText.slice(0, 300)}`,
-      ) as Error & { status?: number };
-      err.status = resp.status;
-      throw err;
+      throw modelHttpError('本地判断模型接口', resp, rawText);
     }
 
     let data: {
