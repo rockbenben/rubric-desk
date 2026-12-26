@@ -1,3 +1,4 @@
+import { confirmAction } from '../confirmAction';
 import { useEffect, useRef, useState } from 'react';
 import { ExampleEffects, type RemoveNegative, type UndoExamples } from './ExampleEffects';
 import { BulkExamples } from './BulkExamples';
@@ -160,7 +161,7 @@ export function Holdouts({ template: initial, reload, close }: {
 
   const save = async () => {
     if (!plan || !name.trim() || !chosen.size) return;
-    if (!confirm((validation ? '独立验证集仅用于优化后验收。' : '') + '留出 ' + held + ' 份材料（' + chosen.size + ' 题），其余 ' + remaining + ' 份可用于积累示例。将选中的题目、脱敏输入、原始附件和人工答案独立保存在本机。删除原历史不会删除测试集。确认留出？')) return;
+    if (!await confirmAction((validation ? '独立验证集仅用于优化后验收。' : '') + '留出 ' + held + ' 份材料（' + chosen.size + ' 题），其余 ' + remaining + ' 份可用于积累示例。将选中的题目、脱敏输入、原始附件和人工答案独立保存在本机。删除原历史不会删除测试集。确认留出？')) return;
     setPending(true); setError('');
     try {
       const next = await api.createHoldout(template.id, plan.revision, [...chosen], name.trim(), validation ? 'validation' : 'test');
@@ -171,7 +172,7 @@ export function Holdouts({ template: initial, reload, close }: {
   };
 
   const remove = async () => {
-    if (!id || !confirm('删除这套题、独立保存的材料、历次成绩和相关最佳版本？原判断记录不受影响。')) return;
+    if (!id || !await confirmAction('删除这套题、独立保存的材料、历次成绩和相关最佳版本？原判断记录不受影响。')) return;
     setPending(true);
     try {
       await api.deleteHoldout(template.id, id);
@@ -207,7 +208,7 @@ export function Holdouts({ template: initial, reload, close }: {
     const files = plan.samples.reduce((n, s) => n + s.attachments, 0);
     const local = plan.samples.filter(s => s.originalMode === 'mock').length;
     const action = batch ? '将批量撤销负面示例并重新回测，整套成功后保存。' : '';
-    if (plan.mode === 'gemini' && !confirm(action + '将整套 ' + plan.samples.length + ' 题的完整脱敏输入、规则和示例发送到 ' +
+    if (plan.mode === 'gemini' && !await confirmAction(action + '将整套 ' + plan.samples.length + ' 题的完整脱敏输入、规则和示例发送到 ' +
       plan.model + '。含 ' + local + ' 道原本地模拟题，原样发送 ' + files + ' 份附件。确认发送？')) return;
     const session = new AbortController();
     controller.current = session;

@@ -1,3 +1,4 @@
+import { confirmAction } from './confirmAction';
 import { Layers, LayoutGrid, Settings, History, Upload, Zap } from 'lucide-react';
 import { Daily, type Page } from './components/Daily';
 import { presets } from '../shared/quick';
@@ -254,7 +255,7 @@ export default function App() {
 
   const handleDeleteWorkspace = async () => {
     if (!detail) return;
-    const ok = window.confirm(
+    const ok = await confirmAction(
       `确定删除工作区「${detail.workspace.name}」吗？\n这会移除该工作区在本地 SQLite 中的分析记录与快照，不会影响您磁盘上的原始文件。独立测试集中的副本会保留。`,
     );
     if (!ok) return;
@@ -387,21 +388,23 @@ export default function App() {
 
             {step === 'trial' && (
               <StepTrialAndPrivacy
-                key={detail.workspace.id}
+                key={detail.workspace.id + settings?.adapterMode}
                 workspaceId={detail.workspace.id}
                 cloudConfig={detail.workspace.cloudConfig}
                 items={detail.items}
                 rules={detail.rules}
                 results={detail.results}
+                lowConfidenceThreshold={settings?.lowConfidenceThreshold ?? 0.75}
                 onUpdated={() => loadWorkspaceDetail(detail.workspace.id)}
                 onNext={() => setStep('batch')}
               />
             )}
 
-            {step === 'batch' && (
+            {step === 'batch' && settings && (
               <StepBatchRun
                 key={detail.workspace.id}
                 workspaceId={detail.workspace.id}
+                adapterMode={settings.adapterMode}
                 items={detail.items}
                 onRefresh={refreshBatch}
                 onNext={() => setStep('review')}

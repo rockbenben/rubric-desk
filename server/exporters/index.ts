@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import { effectiveVerdict } from '../../shared/learning.js';
 import type { DecisionResult, DecisionRule, HumanReview, MaterialItem } from '../../shared/types.js';
 
 const XLSX_MAX_CELL_CHARS = 32767;
@@ -119,17 +120,10 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
 
     for (const r of ruleResults) {
       const rev = reviewMap.get(`${r.itemId}:${r.ruleId}`);
-      const label =
-        rev?.status === 'overridden' && rev.overrideVerdict
-          ? rev.overrideVerdict
-          : rule.questionType === 'noul'
-            ? r.verdictLabel.startsWith('是')
-              ? '是'
-              : '否'
-            : r.verdictLabel;
+      const { label, score } = effectiveVerdict(rule, r, rev);
       counts.set(label, (counts.get(label) || 0) + 1);
-      if (typeof r.scoreValue === 'number') {
-        scoreSum += r.scoreValue;
+      if (score !== undefined) {
+        scoreSum += score;
         scoreCount += 1;
       }
     }

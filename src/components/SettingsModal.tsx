@@ -591,7 +591,7 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
 
           {form.adapterMode === 'mock' && (
             <div className="muted" style={{ fontSize: 12 }}>
-              本地模拟基于规则描述与文本的关键词重叠和固定扰动生成示例结果，不调用真实模型，仅用于零配置体验流程。
+              本地模拟只匹配文本关键词，无法识别图片或核对译文语义。结果仅供体验流程。
             </div>
           )}
 

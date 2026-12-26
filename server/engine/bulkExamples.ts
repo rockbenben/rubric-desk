@@ -1,11 +1,11 @@
 import { negativeEffects, type HoldoutRun, type TestPlan } from '../../shared/backtest.js';
 import { ruleVersion } from './holdout.js';
-import { answers, reviewedAnswer, type ExamplePool } from '../../shared/learning.js';
+import { answers, criteria, reviewedAnswer, type ExamplePool } from '../../shared/learning.js';
 import { presets } from '../../shared/quick.js';
 import type { ProcessingScheme, RuleExample } from '../../shared/types.js';
 import { sha256, uid, type WorkbenchDB } from '../db.js';
 import { historyRows } from '../templateStats.js';
-import { canonical, criteria, restoreInput } from './backtestPlan.js';
+import { canonical, restoreInput } from './backtestPlan.js';
 import { conflicts } from './holdout.js';
 
 export function examplePool(db: WorkbenchDB, source: ProcessingScheme) {

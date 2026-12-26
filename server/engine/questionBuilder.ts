@@ -1,5 +1,5 @@
 import { applyLocalPiiRedaction } from './payloadBuilder.js';
-import type { DecisionResult, DecisionRule } from '../../shared/types.js';
+import type { AdapterMode, DecisionResult, DecisionRule } from '../../shared/types.js';
 import type { CompiledQuestion, RawDecisionAnswer } from '../adapters/base.js';
 
 const QUESTION_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -38,7 +38,7 @@ function appendExamplesToInstructions(baseInstructions: string, rule: DecisionRu
   return parts.join('\n\n');
 }
 
-export function compileQuestions(rules: DecisionRule[]): {
+export function compileQuestions(rules: DecisionRule[], mode?: AdapterMode): {
   questions: Record<string, CompiledQuestion>;
   keyToRule: Record<string, DecisionRule>;
 } {
@@ -56,15 +56,22 @@ export function compileQuestions(rules: DecisionRule[]): {
     }
     usedKeys.add(qkey);
 
-    const instructions = appendExamplesToInstructions(
-      rule.instructions.trim() || `根据提供的内容，判断「${rule.name}」。`,
-      rule,
-    );
+    const base = rule.instructions.trim() || `根据提供的内容，判断「${rule.name}」。`;
+    const mockBinary = mode === 'mock' && rule.questionType === 'noul';
+    const instructions = mockBinary ? base : appendExamplesToInstructions(base, rule);
 
     if (rule.questionType === 'noul') {
       const q: CompiledQuestion = { type: 'noul', instructions };
-      const trueDesc = rule.noulCriteria?.true_description?.trim();
-      const falseDesc = rule.noulCriteria?.false_description?.trim();
+      const positive = [rule.noulCriteria?.true_description?.trim()];
+      const negative = [rule.noulCriteria?.false_description?.trim()];
+      if (mockBinary) {
+        for (const example of rule.examples) {
+          const yes = example.expected === undefined ? example.polarity === 'positive' : example.expected === '是';
+          (yes ? positive : negative).push(example.text.trim());
+        }
+      }
+      const trueDesc = positive.filter(Boolean).join('\n');
+      const falseDesc = negative.filter(Boolean).join('\n');
       if (trueDesc || falseDesc) {
         q.criteria = {
           ...(trueDesc ? { true_description: trueDesc } : {}),
@@ -115,15 +122,17 @@ export function normalizeAnswer(params: {
   isTrial: boolean;
 }): Omit<DecisionResult, 'id' | 'createdAt'> {
   const { workspaceId, itemId, rule, answer, model, inputTokens, isTrial } = params;
-  const finiteNum = (v: unknown, fallback = 0) => {
-    const n = Number(v);
-    return Number.isFinite(n) ? n : fallback;
+  const invalid = () => new Error(`模型对「${rule.name}」返回了无效答案，请检查题型和取值范围后重试。`);
+  if (!answer || answer.type !== rule.questionType) throw invalid();
+  const numeric = (value: unknown, max: number) => {
+    const n = typeof value === 'string' && value.trim() ? Number(value) : value;
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > max) throw invalid();
+    return n;
   };
-  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-  const confidence = Number(clamp01(finiteNum(answer.confidence, 0)).toFixed(4));
+  const confidence = Number(numeric(answer.confidence ?? 0, 1).toFixed(4));
 
   if (rule.questionType === 'noul') {
-    const prob = Number(clamp01(finiteNum(answer.noul, 0)).toFixed(4));
+    const prob = Number(numeric(answer.noul, 1).toFixed(4));
     const threshold = rule.noulThreshold ?? 0.5;
     const verdictLabel = prob >= threshold ? `是 (${Math.round(prob * 100)}%)` : `否 (${Math.round(prob * 100)}%)`;
     return {
@@ -142,7 +151,8 @@ export function normalizeAnswer(params: {
   }
 
   if (rule.questionType === 'choice') {
-    const choiceValue = String(answer.choice ?? '');
+    const choiceValue = typeof answer.choice === 'string' ? answer.choice.trim() : '';
+    if (!choiceValue || !Object.hasOwn(rule.choiceCriteria ?? {}, choiceValue)) throw invalid();
     return {
       workspaceId,
       itemId,
@@ -152,25 +162,19 @@ export function normalizeAnswer(params: {
       choiceValue,
       confidence,
       probabilities: answer.probabilities,
-      verdictLabel: choiceValue || '未命中',
+      verdictLabel: choiceValue,
       model,
       inputTokens,
       isTrial,
     };
   }
 
-  const scoreValue = Number(finiteNum(answer.score, 0).toFixed(3));
   const maxIndex = Math.max(1, (rule.scoreCriteria?.length || 4) - 1);
+  const scoreValue = Number(numeric(answer.score, maxIndex).toFixed(3));
   const normalizedScore = Number(Math.max(0, Math.min(1, scoreValue / maxIndex)).toFixed(4));
-  let topLevelText = '';
-  if (answer.probabilities && answer.legend) {
-    const topKey = Object.entries(answer.probabilities).sort((a, b) => b[1] - a[1])[0]?.[0];
-    if (topKey && answer.legend[topKey]) {
-      topLevelText = answer.legend[topKey].split(/[:：]/)[0].slice(0, 18);
-    }
-  }
-  const verdictLabel = topLevelText
-    ? `${scoreValue.toFixed(2)} / ${maxIndex} (${topLevelText})`
+  const level = rule.scoreCriteria?.[Math.round(scoreValue)]?.split(/[:：]/)[0].slice(0, 18);
+  const verdictLabel = level
+    ? `${scoreValue.toFixed(2)} / ${maxIndex} (${level})`
     : `${scoreValue.toFixed(2)} / ${maxIndex}`;
 
   return {

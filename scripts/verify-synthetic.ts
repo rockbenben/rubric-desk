@@ -1,4 +1,5 @@
 import { analyzeDecline } from '../server/declineAnalysis.js';
+import { confirmAction } from '../src/confirmAction.js';
 import { reviewTrends } from '../server/reviewTrends.js';
 import { dailyReviews } from '../server/engine/dailyReviews.js';
 import type { DailyReviews, ExamplePool, PriorityReview } from '../shared/learning.js';
@@ -34,7 +35,7 @@ import { scanLocalPath } from '../server/parsers/localScanner.js';
 import { recommendActions } from '../server/recommender/index.js';
 import { synthesizeRulesFromGoal } from '../server/recommender/goalParser.js';
 import { buildCloudPayload, previewCloudPayload } from '../server/engine/payloadBuilder.js';
-import { compileQuestions } from '../server/engine/questionBuilder.js';
+import { compileQuestions, normalizeAnswer } from '../server/engine/questionBuilder.js';
 import { BatchRunner } from '../server/engine/batchRunner.js';
 import { LocalMockDecisionAdapter } from '../server/adapters/localMockAdapter.js';
 import { LocalDecisionAdapter } from '../server/adapters/localDecision.js';
@@ -962,6 +963,14 @@ async function main() {
   assert.equal(tickets.items[5].fields['工单号'], 'TK-306');
 
   console.log('15. Checking quick decisions, history, template updates and batch isolation...');
+  let cancel!: (choice: boolean) => void;
+  const waiting = confirmAction('发送', () => new Promise(resolve => { cancel = resolve; }));
+  assert.equal(await confirmAction('重复提交', () => true), false);
+  cancel(false);
+  assert.equal(await waiting, false);
+  assert.equal(await confirmAction('对话框不可用', async () => { throw new Error('unavailable'); }), false);
+  assert.equal(await confirmAction('桌面确认', async () => true), true);
+  assert.equal(await confirmAction('浏览器取消', () => false), false);
   const { app, db: local } = await createApp(path.join(tmpDir, 'daily.sqlite'));
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -973,7 +982,36 @@ async function main() {
         method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       });
     const batch = local.listWorkspaces()[0];
+    for (const route of ['trial', 'batch/start']) {
+      assert.equal((await call('workspaces/' + batch.id + '/' + route, { adapterMode: 'gemini' })).status, 409);
+    }
+    for (const [id, text, expected] of [
+      ['reply', '仅通知，无需回复，谢谢。', ['否']],
+      ['reply', '请确认收到，谢谢。', ['是']],
+      ['priority', '已解决，无需处理', ['0']],
+      ['priority', '今天下班前提交', ['2']],
+      ['value', '附具体方法和操作步骤', ['精读']],
+      ['risk', '发现账号被盗，存在资金损失。', ['是']],
+      ['ticket', '线上支付崩溃，所有用户无法付款，请立即处理', ['是', '故障', '3']],
+      ['translation', '质检记录显示译文有漏译和单位错误。', ['是']],
+    ] as const) {
+      const preset = presets.find(p => p.id === id)!;
+      const response = await call('quick', { template: preset, mode: 'mock', text });
+      assert.equal(response.status, 201, text);
+      const row = await response.json() as QuickRecord;
+      assert.deepEqual(row.results.map((r, i) => prediction(preset.rules[i], r)), expected, text);
+      await call('quick/' + row.id, undefined, 'DELETE');
+    }
     const template = presets.find(p => p.id === 'ticket')!;
+    for (const expected of ['是', '否']) {
+      const text = '收到通知';
+      const rule = { ...template.rules[0], examples: [{ text, expected }] };
+      const response = await call('quick', { template: { ...template, rules: [rule] }, text, mode: 'mock' });
+      assert.equal(response.status, 201);
+      const row = await response.json() as QuickRecord;
+      assert.equal(prediction(row.template.rules[0], row.results[0]), expected);
+      await call('quick/' + row.id, undefined, 'DELETE');
+    }
     const image = 'data:image/png;base64,' + tinyPngBase64;
     const input = { template, mode: 'mock', text: '工单 13812345678', image };
     assert.equal((await call('quick', { ...input, image: undefined, text: ' ' })).status, 400);
@@ -1010,6 +1048,31 @@ async function main() {
     const subset = await call('workspaces/' + batch.id + '/export?format=json&itemIds=');
     assert.equal(((await subset.json()) as { count: number }).count, 0);
     assert.equal(local.listMaterialItems(batch.id).length, 6);
+
+    const batchRules = local.listRules(batch.id);
+    const scoreRule = batchRules.find(r => r.questionType === 'score')!;
+    const [firstItem, secondItem] = local.listMaterialItems(batch.id);
+    const scores = [firstItem, secondItem].map((item, index) => ({
+      ...record.results[2], id: item.id, ruleId: scoreRule.id, itemId: item.id,
+      scoreValue: 1.7 + index, verdictLabel: index ? '2.70 / 3' : '1.70 / 3',
+    }));
+    const reviewedBook = XLSX.read(exportAsXlsx({
+      items: [firstItem, secondItem], rules: [scoreRule], results: scores,
+      reviews: [{ id: 'review', workspaceId: batch.id, ruleId: scoreRule.id, itemId: secondItem.id,
+        status: 'overridden', overrideVerdict: '0', note: '', updatedAt: record.createdAt }],
+    }), { type: 'buffer' });
+    const distribution = XLSX.utils.sheet_to_json<Record<string, unknown>>(reviewedBook.Sheets['规则结论统计']);
+    assert.deepEqual(distribution.map(row => [row.结论项, row.平均分]), [['2', 1], ['0', 1]]);
+
+    for (const answer of [
+      { type: 'noul', confidence: 1 }, { type: 'noul', noul: -1, confidence: 1 },
+      { type: 'choice', choice: '不存在的分类', confidence: 1 },
+      { type: 'score', score: 4, confidence: 1 },
+    ] as const) {
+      const rule = batchRules.find(r => r.questionType === answer.type)!;
+      assert.throws(() => normalizeAnswer({ workspaceId: batch.id, itemId: firstItem.id, rule, answer,
+        model: 'test', inputTokens: 1, isTrial: false }), /无效/);
+    }
 
     console.log('16. Checking desktop input and rejecting unauthorized shortcut sessions...');
     const selected = '测试选区📝\n第二行';
@@ -1065,6 +1128,8 @@ async function main() {
     const nextTarget = exampleDestination(local.listSchemes(), 'second-result', template.id, template.rules[0], '否');
     assert.equal(nextTarget.target?.id, copy.id);
     assert.equal(nextTarget.target?.rules.findIndex(nextTarget.compatible), 0);
+    const changedScale = { ...copy, rules: [{ ...template.rules[2], scoreCriteria: ['立即处理', '已完成'] }] };
+    assert.equal(exampleDestination([changedScale], 'old-score', copy.id, template.rules[2], '0').target, undefined);
     const applied = learned.map(rule => local.createRule(batch.id, rule));
     for (const rule of applied) {
       const compiled = compileQuestions([rule]).questions[rule.key];

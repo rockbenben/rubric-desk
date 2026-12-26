@@ -1,3 +1,4 @@
+import { confirmAction } from '../confirmAction';
 import { useEffect, useRef, useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import { answers, exampleLabel } from '../../shared/learning';
@@ -42,8 +43,10 @@ export function TemplateEditor({ initial, onSave, close }: {
       const rules = rows.map(({ rule, options, threshold }, index) => {
         const lines = options.split('\n').map(line => line.trim()).filter(Boolean);
         const categories = Object.fromEntries(lines.map(line => {
-          const [label, ...rest] = line.split(/[：:]/);
-          return [label.trim(), rest.join('：').trim() || label.trim()];
+          const separator = line.search(/[：:]/);
+          if (separator < 0) return [line, line];
+          const label = line.slice(0, separator).trim();
+          return [label, line.slice(separator + 1).trim() || label];
         }));
         if (!rule.instructions.trim()) throw new Error('请填写问题 ' + (index + 1) + ' 的判断标准。');
         if (rule.questionType === 'choice' && (Object.keys(categories).length < 2 ||
@@ -97,9 +100,9 @@ export function TemplateEditor({ initial, onSave, close }: {
         return <section key={i}>
           <div className="desk-line">
             <label><input type="checkbox" checked={rule.enabled} onChange={e => update({ enabled: e.target.checked })}/>问题 {i + 1}</label>
-            <select className="select" aria-label="题型" value={rule.questionType} onChange={e => {
+            <select className="select" aria-label="题型" value={rule.questionType} onChange={async e => {
               const type = e.target.value as Rule['questionType'];
-              if (rule.examples.length && !confirm('切换题型会清除本问题的旧示例，继续吗？')) return;
+              if (rule.examples.length && !await confirmAction('切换题型会清除本问题的旧示例，继续吗？')) return;
               update({ questionType: type, examples: [] }, type === 'score' ? '0 不符合\n1 部分符合\n2 完全符合' : '');
             }}><option value="noul">是非判断</option><option value="choice">分类判断</option><option value="score">评分判断</option></select>
             <button type="button" className="plain" aria-label="删除问题" disabled={rows.length === 1}
@@ -114,8 +117,10 @@ export function TemplateEditor({ initial, onSave, close }: {
             <input className="input" type="number" min="0" max="1" step="any" value={threshold}
               onChange={e => update({}, options, e.target.value)}/></label>}
           {rule.noulCriteria && rule.questionType === 'noul' && (['true_description', 'false_description'] as const).map(key =>
-            <input key={key} aria-label={key} className="input" value={rule.noulCriteria![key]}
-              onChange={e => update({ noulCriteria: { ...rule.noulCriteria!, [key]: e.target.value } })}/>)}
+            <label key={key}>{key === 'true_description' ? '判为“是”的条件' : '判为“否”的条件'}
+              <textarea className="textarea" value={rule.noulCriteria![key] ?? ''}
+                onChange={e => update({ noulCriteria: { ...rule.noulCriteria!, [key]: e.target.value } })}/>
+            </label>)}
           {rule.examples.length > 0 && <details><summary>随问题发送的示例（{rule.examples.length}）</summary>
             {rule.examples.map(ex => <div className="learn-form" key={ex.id}>
               <div className="desk-line"><b>{exampleLabel(ex)}</b>

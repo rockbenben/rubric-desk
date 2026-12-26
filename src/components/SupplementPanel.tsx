@@ -1,3 +1,4 @@
+import { confirmAction } from '../confirmAction';
 import { useEffect, useState } from 'react';
 import type { SupplementPlan } from '../../shared/backtest';
 import type { ReleaseReview } from '../../shared/types';
@@ -30,7 +31,7 @@ export function SupplementPanel({ id, target, review, busy, setBusy, refresh, au
   if (!missing && !progress && !error) return null;
   async function confirmPlan() {
     if (!plan || busy || !plan.size) return;
-    if (plan.mode === 'gemini' && !confirm('将向 ' + plan.model + ' 发送两版规则、示例及全部验证题的脱敏输入，每版含 ' +
+    if (plan.mode === 'gemini' && !await confirmAction('将向 ' + plan.model + ' 发送两版规则、示例及全部验证题的脱敏输入，每版含 ' +
       plan.local + ' 道原模拟题和 ' + plan.attachments + ' 份未脱敏附件。共 ' + plan.total * 2 + ' 次判断，确认发送？')) return;
     const controller = new AbortController();
     setSession(controller); setBusy(true); setError(''); setProgress('正在重新验收…');

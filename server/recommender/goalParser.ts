@@ -78,7 +78,7 @@ export function synthesizeRulesFromGoal(goalText: string): {
   }
 
   const typesDesc = rules
-    .map((r) => (r.questionType === 'noul' ? '是非判断' : r.questionType === 'choice' ? '多选分类' : '量表评分'))
+    .map((r) => (r.questionType === 'noul' ? '是非判断' : r.questionType === 'choice' ? '单选分类' : '量表评分'))
     .join(' + ');
 
   return {

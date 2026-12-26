@@ -1,3 +1,4 @@
+import { confirmAction } from '../confirmAction';
 import { useEffect, useRef, useState } from 'react';
 import { CriteriaReview, OptimizationResult } from './CriteriaReview';
 import type { QuestionMinimum } from '../../shared/types';
@@ -65,7 +66,7 @@ export function VersionRankingPanel({ template, versions, pending, setPending, r
     if (!plan || pending || (!changes && selected.size < 2)) return;
     const numbers = changes ? [active, head + 1] : [...selected].sort((a, b) => a - b);
     const validation = changes ? plan.validation : { size: 0, attachments: 0, local: 0 };
-    if (plan.mode === 'gemini' && !confirm('将使用 ' + plan.model + ' 对 ' + numbers.length + ' 个版本分别判断 ' +
+    if (plan.mode === 'gemini' && !await confirmAction('将使用 ' + plan.model + ' 对 ' + numbers.length + ' 个版本分别判断 ' +
       size + ' 道测试题和 ' + validation.size + ' 道验证题，共 ' + numbers.length * (size + validation.size) +
       ' 次判断。每版发送完整脱敏输入、规则及示例，含 ' + (plan.local + validation.local) + ' 道原模拟题和 ' +
       (plan.attachments + validation.attachments) + ' 份原样附件。确认发送？')) return;

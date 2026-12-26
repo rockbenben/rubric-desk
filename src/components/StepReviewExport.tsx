@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { DecisionResult, DecisionRule, HumanReview, MaterialItem, ProcessingScheme } from '../../shared/types';
 import { presets } from '../../shared/quick';
-import { answers, prediction, reviewedAnswer } from '../../shared/learning';
+import { answers, effectiveVerdict, prediction, reviewedAnswer } from '../../shared/learning';
 import { LearnExample } from './LearnExample';
 import { api } from '../api';
 
@@ -51,15 +51,6 @@ export const StepReviewExport: React.FC<Props> = ({
     return m;
   }, [reviews]);
 
-  const getEffectiveLabel = (itemId: string, rule: DecisionRule): string => {
-    const res = resultMap.get(`${itemId}:${rule.id}`);
-    const rev = reviewMap.get(`${itemId}:${rule.id}`);
-    if (rev?.status === 'overridden' && rev.overrideVerdict) return rev.overrideVerdict;
-    if (!res) return '';
-    if (rule.questionType === 'noul') return res.verdictLabel.startsWith('是') ? '是' : '否';
-    return res.verdictLabel;
-  };
-
   // Per-rule outcome distribution summary
   const ruleStats = useMemo(() => {
     return rules.map((rule) => {
@@ -71,10 +62,10 @@ export const StepReviewExport: React.FC<Props> = ({
 
       for (const r of ruleResults) {
         if (r.confidence < lowConfidenceThreshold) lowConfCount += 1;
-        const effectiveLabel = getEffectiveLabel(r.itemId, rule) || r.verdictLabel;
-        counts.set(effectiveLabel, (counts.get(effectiveLabel) || 0) + 1);
-        if (typeof r.scoreValue === 'number') {
-          scoreSum += r.scoreValue;
+        const { label, score } = effectiveVerdict(rule, r, reviewMap.get(`${r.itemId}:${rule.id}`));
+        counts.set(label, (counts.get(label) || 0) + 1);
+        if (score !== undefined) {
+          scoreSum += score;
           scoreCount += 1;
         }
       }
@@ -143,8 +134,9 @@ export const StepReviewExport: React.FC<Props> = ({
         return false;
       }
       if (selectedRule && verdictFilterValue) {
-        const eff = getEffectiveLabel(item.id, selectedRule);
-        if (eff !== verdictFilterValue) return false;
+        const key = `${item.id}:${selectedRule.id}`;
+        const result = resultMap.get(key);
+        if (!result || effectiveVerdict(selectedRule, result, reviewMap.get(key)).label !== verdictFilterValue) return false;
       }
       if (q) {
         const haystack = `${item.title} ${item.sourcePath} ${item.primaryText} ${Object.values(item.fields || {}).join(' ')}`.toLowerCase();
@@ -170,6 +162,7 @@ export const StepReviewExport: React.FC<Props> = ({
   const handleExport = async (format: 'xlsx' | 'csv' | 'json' | 'md') => {
     if (exporting || (exportFilteredOnly && !filteredItems.length)) return;
     setExporting(true);
+    setNotice('');
     setError('');
     try {
       const itemIds =
@@ -182,6 +175,7 @@ export const StepReviewExport: React.FC<Props> = ({
       a.href = url;
       a.download = filename;
       a.click();
+      setNotice(`已请求下载「${filename}」，共 ${itemIds?.length ?? items.length} 条。请在下载目录中查看。`);
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -323,11 +317,6 @@ export const StepReviewExport: React.FC<Props> = ({
               </div>
             ))}
           </div>
-          {notice && (
-            <div style={{ marginTop: 12, padding: '8px 12px', borderRadius: 8, background: 'var(--success-soft)', color: 'var(--success)', fontSize: 13 }}>
-              {notice}
-            </div>
-          )}
         </div>
       )}
 
@@ -381,6 +370,7 @@ export const StepReviewExport: React.FC<Props> = ({
           </div>
         </div>
 
+        {notice && <div role="status" style={{ marginBottom: 12, color: 'var(--success)', fontSize: 13 }}>{notice}</div>}
         {error && (
           <div style={{ marginBottom: 12, padding: '8px 12px', borderRadius: 8, background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: 13 }}>
             {error}
@@ -499,6 +489,7 @@ export const StepReviewExport: React.FC<Props> = ({
                     const rev = reviewMap.get(key);
                     const isEditing = editingKey === key;
                     const source = rule.templateSource;
+                    const predictedScore = source && res && rule.questionType === 'score' ? prediction(rule, res) : undefined;
                     const template = source && [...schemes, ...presets].find(t => t.id === source.id);
                     const expected = res && rev && !rev.automatic && rev.status !== 'flagged'
                       ? reviewedAnswer(rule, res, rev.status === 'approved' ? res.verdictLabel : rev.overrideVerdict)
@@ -519,8 +510,8 @@ export const StepReviewExport: React.FC<Props> = ({
                         <div className="space-between" style={{ flexWrap: 'wrap', gap: 6 }}>
                           <div className="row" style={{ fontSize: 13, flexWrap: 'wrap' }}>
                             <strong>{rule.name}</strong>
-                            <span>AI：{res ? (source && rule.questionType === 'score'
-                              ? res.verdictLabel.split(' (')[0] + ' · 按 ' + prediction(rule, res) + ' 分统计'
+                            <span>AI：{res ? (predictedScore !== undefined
+                              ? res.verdictLabel.split(' (')[0] + ' · 原判 ' + predictedScore + ' 分'
                               : res.verdictLabel) : '未评估'}</span>
                             {res && (
                               <span
@@ -581,10 +572,12 @@ export const StepReviewExport: React.FC<Props> = ({
                           expected={expected} schemes={schemes} onSaved={onReviewed} reason={rev?.note}/>}
                         {isEditing && (
                           <div className="row">
-                            {source ? <select aria-label="正确答案" className="select" style={{ flex: 1 }}
+                            {source ? <select aria-label="正确答案" className="select" style={{ flex: 1, minWidth: 0 }}
                               value={overrideVal} onChange={e => setOverrideVal(e.target.value)}>
                               <option value="">选择正确答案</option>
-                              {answers(rule).map(answer => <option key={answer}>{answer}</option>)}
+                              {answers(rule).map((answer, i) => <option key={answer} value={answer}>
+                                {rule.questionType === 'score' ? rule.scoreCriteria?.[i] ?? answer : answer}
+                              </option>)}
                             </select> : <input
                               className="input"
                               style={{ flex: 1 }}

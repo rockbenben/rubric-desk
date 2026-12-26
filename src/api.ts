@@ -2,6 +2,7 @@ import type { SupplementPlan, SupplementEvent, ValidationScore, CriteriaApproval
 import type { DailyReviews, PriorityReview, DeclineSettings, ExamplePool, TemplateStats } from '../shared/learning';
 import type { QuickInput, QuickRecord } from '../shared/quick';
 import type {
+  AdapterMode,
   AppSettings,
   AppSettingsView,
   BatchRunProgress,
@@ -204,19 +205,19 @@ export const api = {
       `/api/workspaces/${workspaceId}/payload-preview${itemId ? `?itemId=${encodeURIComponent(itemId)}` : ''}`,
     ),
 
-  runTrial: (workspaceId: string, itemIds?: string[], sampleSize = 4) =>
+  runTrial: (workspaceId: string, adapterMode: AdapterMode, sampleSize = 4, itemIds?: string[]) =>
     request<{ evaluatedItems: number; inputTokens: number; results: DecisionResult[] }>(
       `/api/workspaces/${workspaceId}/trial`,
       {
         method: 'POST',
-        body: JSON.stringify({ itemIds, sampleSize }),
+        body: JSON.stringify({ itemIds, sampleSize, adapterMode }),
       },
     ),
 
-  startBatch: (workspaceId: string, mode: BatchRunProgress['mode']) =>
+  startBatch: (workspaceId: string, mode: BatchRunProgress['mode'], adapterMode: AdapterMode) =>
     request<{ ok: boolean; state: BatchRunProgress }>(`/api/workspaces/${workspaceId}/batch/start`, {
       method: 'POST',
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify({ mode, adapterMode }),
     }),
   pauseBatch: () => request<{ ok: boolean; state: BatchRunProgress }>('/api/batch/pause', { method: 'POST' }),
   resumeBatch: () => request<{ ok: boolean; state: BatchRunProgress }>('/api/batch/resume', { method: 'POST' }),

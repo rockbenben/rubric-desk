@@ -187,7 +187,7 @@ export class BatchRunner {
       return { status: 'skipped', results: [], inputTokens: 0 };
     }
 
-    const { questions, keyToRule } = compileQuestions(targetRules);
+    const { questions, keyToRule } = compileQuestions(targetRules, settings.adapterMode);
     if (
       cloudConfig.piiRedaction &&
       (cloudConfig.piiRedaction.maskPhone || cloudConfig.piiRedaction.maskEmail || cloudConfig.piiRedaction.maskIdCard)

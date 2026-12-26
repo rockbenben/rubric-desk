@@ -1,3 +1,4 @@
+import { confirmAction } from '../confirmAction';
 import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type { TestPlan, TestResult, TestSummary } from '../../shared/backtest';
@@ -52,7 +53,7 @@ export function Backtest({ template, close }: { template: ProcessingScheme; clos
   const files = chosen.reduce((n, s) => n + s.attachments, 0);
   const run = async () => {
     if (!plan || !selected.size || running) return;
-    if (cloud && !confirm('将向 ' + plan.model + ' 发送 ' + selected.size + ' 道题的脱敏材料、当前判断规则与示例，' +
+    if (cloud && !await confirmAction('将向 ' + plan.model + ' 发送 ' + selected.size + ' 道题的脱敏材料、当前判断规则与示例，' +
       '最多调用 ' + selected.size * 2 + ' 次。含原本地模拟题 ' + chosen.filter(s => s.originalMode === 'mock').length +
       ' 道，原样发送的图片或 PDF 共 ' + files + ' 份。确认发送？')) return;
     const session = new AbortController();

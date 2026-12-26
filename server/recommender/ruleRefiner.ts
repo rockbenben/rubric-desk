@@ -60,7 +60,7 @@ const D2_META_QUESTIONS: Record<string, CompiledQuestion> = {
     instructions: '判断用户的处理目标是否包含「把材料分成多个类别/归类/打标签/分组」。',
     criteria: {
       true_description: '用户希望把材料归入不同类别、标签、主题或路由到不同处理方向。',
-      false_description: '用户没有要求多选分类。',
+      false_description: '用户没有要求分类。',
     },
   },
   wants_score: {
@@ -205,7 +205,7 @@ export async function synthesizeRulesWithD2(params: {
     }
 
     const typesDesc = rules
-      .map((r) => (r.questionType === 'noul' ? '是非判断' : r.questionType === 'choice' ? '多选分类' : '量表评分'))
+      .map((r) => (r.questionType === 'noul' ? '是非判断' : r.questionType === 'choice' ? '单选分类' : '量表评分'))
       .join(' + ');
 
     return {

@@ -1,3 +1,4 @@
+import { confirmAction } from '../confirmAction';
 import { useState } from 'react';
 import type { CriteriaChange, RankingPlan, VersionRanking } from '../../shared/backtest';
 import { api } from '../api';
@@ -29,7 +30,7 @@ export function RepairPanel({ id, available, busy, setBusy, reload }: {
   async function run(changes: CriteriaChange[], minimum: number, critical: QuestionMinimum[]) {
     if (!plan || busy) return;
     const total = 2 * (size + plan.validation.size);
-    if (plan.mode === 'gemini' && !confirm('将使用 ' + plan.model + ' 共判断 ' + total +
+    if (plan.mode === 'gemini' && !await confirmAction('将使用 ' + plan.model + ' 共判断 ' + total +
       ' 次。每版发送脱敏输入、规则及示例，含 ' + (plan.local + plan.validation.local) + ' 道原模拟题和 ' +
       (plan.attachments + plan.validation.attachments) + ' 份原样附件。' +
       (automatic ? '独立验证达到 ' + minimum + '% 且通过综合和关键问题防退步审核后自动上线。' : '达标后仍须手动上线。') + '确认发送？')) return;

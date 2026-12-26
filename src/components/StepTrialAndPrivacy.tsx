@@ -7,6 +7,7 @@ import type {
   MaterialItem,
 } from '../../shared/types';
 import { api } from '../api';
+import { confirmAction } from '../confirmAction';
 
 interface Props {
   workspaceId: string;
@@ -14,6 +15,7 @@ interface Props {
   items: MaterialItem[];
   rules: DecisionRule[];
   results: DecisionResult[];
+  lowConfidenceThreshold: number;
   onUpdated: () => Promise<void>;
   onNext: () => void;
 }
@@ -24,6 +26,7 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
   items,
   rules,
   results,
+  lowConfidenceThreshold,
   onUpdated,
   onNext,
 }) => {
@@ -96,13 +99,17 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
 
   const handleRunTrial = async () => {
     const clampedSize = Math.max(1, Math.min(10, Math.max(1, items.length), Math.floor(sampleSize) || 1));
+    if (!preview) return;
+    if (preview.adapterMode === 'gemini' && !await confirmAction(
+      `将向 Gemini 发送最多 ${clampedSize} 条样本的所选字段、规则与示例，已勾选的附件会原样发送。确认试运行？`,
+    )) return;
     setSampleSize(clampedSize);
     setRunning(true);
     setError('');
     setTrialInfo('');
     setFeedbackMsg('');
     try {
-      const out = await api.runTrial(workspaceId, undefined, clampedSize);
+      const out = await api.runTrial(workspaceId, preview.adapterMode, clampedSize);
       setTrialInfo(`试运行完成：共评估 ${out.evaluatedItems} 条样本，输入消耗约 ${out.inputTokens} tokens（输出 0 tokens）。`);
       await onUpdated();
     } catch (err) {
@@ -317,7 +324,7 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
             />
             <button
               className="btn btn-primary"
-              disabled={running || items.length === 0 || rules.length === 0}
+              disabled={running || !preview || items.length === 0 || rules.length === 0}
               onClick={handleRunTrial}
             >
               {running ? '试运行中...' : '立即试运行'}
@@ -366,7 +373,7 @@ export const StepTrialAndPrivacy: React.FC<Props> = ({
                           <strong>{ruleMap.get(r.ruleId)?.name || r.ruleId}</strong>：{r.verdictLabel}
                         </span>
                         <div className="row" style={{ gap: 4 }}>
-                          <span className={`badge ${r.confidence < 0.75 ? 'badge-warn' : 'badge-green'}`}>
+                          <span className={`badge ${r.confidence < lowConfidenceThreshold ? 'badge-warn' : 'badge-green'}`}>
                             {Math.round(r.confidence * 100)}%
                           </span>
                           <button

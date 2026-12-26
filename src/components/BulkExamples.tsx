@@ -1,3 +1,4 @@
+import { confirmAction } from '../confirmAction';
 import { useEffect, useRef, useState } from 'react';
 import type { TestPlan } from '../../shared/backtest';
 import type { ExamplePool } from '../../shared/learning';
@@ -36,7 +37,7 @@ export function BulkExamples({ templateId, plan, pending, setPending, saved, bac
     if (compare && plan.mode === 'gemini') {
       const files = plan.samples.reduce((n, s) => n + s.attachments, 0);
       const local = plan.samples.filter(s => s.originalMode === 'mock').length;
-      if (!confirm('将用 ' + plan.model + ' 对「' + pool.destination + '」回测两轮，共 ' + size * 2 +
+      if (!await confirmAction('将用 ' + plan.model + ' 对「' + pool.destination + '」回测两轮，共 ' + size * 2 +
         ' 次判断。每轮发送 ' + size + ' 题完整脱敏输入（含 ' + local + ' 道原模拟题）、' + files +
         ' 份原样附件、规则和已有示例。第二轮还会发送所选示例及其答案。' +
         (extra ? '若准确率下降，逐条分析将重复发送相关题目、附件和其余示例，最多额外判断 ' + extra + ' 次。' : '') +

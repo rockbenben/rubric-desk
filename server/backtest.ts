@@ -12,7 +12,7 @@ import { Router } from 'express';
 import { conflicts, matchCases, fixedPlan, freeze, holdoutRevision, report } from './engine/holdout.js';
 import { uid, type WorkbenchDB } from './db.js';
 import { presets } from '../shared/quick.js';
-import { answers, prediction } from '../shared/learning.js';
+import { prediction } from '../shared/learning.js';
 import { summarize, type RankingEvent, type TestEvent, type TestPlan, type TestResult } from '../shared/backtest.js';
 import { createAdapter, resolveDecisionModel } from './engine/batchRunner.js';
 import { personal, prepareBacktest, redact, type Pair } from './engine/backtestPlan.js';
@@ -43,7 +43,7 @@ export async function runPairs(db: WorkbenchDB, plan: Pick<TestPlan, 'mode' | 'm
           ...rule, key: 'q_0', id: sample.id, workspaceId: '', version: 1, createdAt: '', updatedAt: '',
           examples: side === 'before' ? rule.examples.filter(e => !personal(e)) : rule.examples,
         };
-        const { questions } = compileQuestions([current]);
+        const { questions } = compileQuestions([current], plan.mode);
         questions.q_0.instructions = redact(questions.q_0.instructions);
         const estimate = limiter?.estimateTokens(input, questions);
         const reservation = estimate && limiter
@@ -55,15 +55,9 @@ export async function runPairs(db: WorkbenchDB, plan: Pick<TestPlan, 'mode' | 'm
         limiter?.reconcile(reservation ?? null, response.inputTokens, estimate?.chars);
         signal.throwIfAborted();
         const answer = response.answers.q_0;
-        if (!answer || answer.type !== rule.questionType ||
-          (answer.type === 'noul' && !(Number.isFinite(answer.noul) && answer.noul! >= 0 && answer.noul! <= 1)) ||
-          (answer.type === 'score' && !(Number.isFinite(answer.score) && answer.score! >= 0 &&
-            answer.score! <= answers(rule).length - 1))) throw new Error('无效结果');
         const normalized = normalizeAnswer({ rule: current, answer, workspaceId: '', itemId: sample.id,
           model: response.model, inputTokens: response.inputTokens, isTrial: false });
-        const value = prediction(rule, normalized);
-        if (!answers(rule).includes(value)) throw new Error('答案不在量表中');
-        result[side] = value;
+        result[side] = prediction(rule, normalized);
       }
     } catch (e) {
       signal.throwIfAborted();

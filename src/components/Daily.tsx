@@ -1,3 +1,4 @@
+import { confirmAction } from '../confirmAction';
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, BookmarkPlus, ChevronRight, CircleHelp, Copy, FileCheck2, History, ImagePlus,
   Inbox, ListOrdered, MessageSquareText, Pencil, Plus, Search, ShieldCheck, Star, Trash2, X, Zap } from 'lucide-react';
@@ -58,7 +59,8 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
   const [snapshotSource, setSnapshotSource] = useState<string>();
   const [snapshot, setSnapshot] = useState<ProcessingScheme>();
   const [selected, setSelected] = useState('');
-  const [search, setSearch] = useState('');
+  const [librarySearch, setLibrarySearch] = useState('');
+  const [historySearch, setHistorySearch] = useState('');
   const [filter, setFilter] = useState('全部');
   const [stars, setStars] = useState<string[]>(() => {
     try {
@@ -88,13 +90,21 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
   const file = useRef<HTMLInputElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const questionField = useRef<HTMLInputElement>(null);
+  const searchField = useRef<HTMLInputElement>(null);
   const templates = [...schemes, ...presets].sort((a, b) => Number(stars.includes(b.id)) - Number(stars.includes(a.id)));
   const choices = snapshot ? [snapshot, ...templates] : templates;
   const active = choices.find(t => t.id === selected);
   const library = page === 'library';
   const quick = page === 'quick';
   const cloud = settings.adapterMode === 'gemini';
+  const search = quick ? '' : library ? librarySearch : historySearch;
+  const setSearch = library ? setLibrarySearch : setHistorySearch;
+  const searchLabel = library ? '搜索模板或问题' : '搜索材料、模板或复核结论';
   const query = search.trim().toLowerCase();
+  const clearSearch = () => {
+    setSearch('');
+    searchField.current?.focus();
+  };
   const showError = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
   useEffect(() => { api.history().then(setHistory).catch(showError); }, []);
   useEffect(() => {
@@ -134,7 +144,6 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
       window.removeEventListener('blur', reset);
     };
   }, []);
-  useEffect(() => { setSearch(''); }, [page]);
   useEffect(() => {
     if (!pendingDrop || pendingDrop.id === consumedDropId.current) return;
     consumedDropId.current = pendingDrop.id;
@@ -212,17 +221,15 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
     }
   };
   const customTemplate = { ...blank, rules: [question(custom.trim().slice(0, 48), custom.trim())] };
-  const canRun = !busy && Boolean(text.trim() || image) && Boolean(active || custom.trim());
+  const missing = !text.trim() && !image
+    ? { field, hint: '请输入文字或添加图片' }
+    : !active && !custom.trim()
+      ? { field: questionField, hint: '请填写判断问题或选择模板' }
+      : undefined;
   const run = async () => {
     if (busy) return;
-    if (!canRun) {
-      if (!text.trim() && !image) {
-        setError('请先输入文字或添加图片。');
-        field.current?.focus();
-      } else {
-        setError('请先填写判断问题，或在下方选择一个模板。');
-        questionField.current?.focus();
-      }
+    if (missing) {
+      missing.field.current?.focus();
       return;
     }
     const textBytes = new TextEncoder().encode(text).length;
@@ -230,7 +237,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
       setError(`文本内容超过 1 MB 上限（当前 ${formatByteSize(textBytes)}）。大段材料请使用批量处理。`);
       return;
     }
-    if (cloud && !window.confirm('将向 Gemini 发送脱敏后的正文、问题及示例，以及分类或评分标准。' +
+    if (cloud && !await confirmAction('将向 Gemini 发送脱敏后的正文、问题及示例，以及分类或评分标准。' +
       (image ? '图片将原样发送，请先检查敏感内容。' : '') + '确认继续？')) return;
     setBusy(true);
     setError('');
@@ -376,8 +383,15 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
     {!quick && <div className="desk-line tools">
       {library && <div>{['全部', '我的', '收藏', '内置'].map(tab =>
         <button key={tab} className="plain" aria-pressed={tab === filter} onClick={() => setFilter(tab)}>{tab}</button>)}</div>}
-      <label><Search size={16}/><input placeholder={library ? '搜索模板或问题' : '搜索材料、模板或复核结论'}
-        value={search} onChange={e => setSearch(e.target.value)}/></label>
+      <div className="desk-search">
+        <Search size={16}/>
+        <input ref={searchField} aria-label={searchLabel} placeholder={searchLabel}
+          value={search} onChange={e => setSearch(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === 'Escape' && !e.nativeEvent.isComposing) clearSearch();
+          }}/>
+        {search && <button className="plain" aria-label="清空搜索" onClick={clearSearch}><X size={16}/></button>}
+      </div>
     </div>}
     {quick && !record && <section className={`composer${dragging ? ' dragging' : ''}`}
       onDragEnter={e => {
@@ -432,7 +446,11 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
         const f = e.clipboardData.files[0];
         if (f) { e.preventDefault(); void attach(f); }
       }}
-      onKeyDown={e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') void run(); }}>
+      onKeyDown={e => {
+        if (!(e.ctrlKey || e.metaKey) || e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+        e.preventDefault();
+        if (!e.repeat) void run();
+      }}>
       <textarea ref={field} aria-label="判断内容" value={text} disabled={busy} onChange={e => setText(e.target.value)}
         placeholder="在这里输入、粘贴，或直接拖入图片 / 文本文件（字幕、多文件、文件夹及 PDF / Office 将自动转入批量处理）…"/>
       {image && <div className="attachment"><img src={image} alt="待判断图片"/><button className="plain" aria-label="移除图片" onClick={() => setImage(undefined)}><X size={16}/></button></div>}
@@ -440,7 +458,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
         <input ref={file} type="file" hidden accept={QUICK_FILE_ACCEPT}
           onChange={e => { const f = e.target.files?.[0]; if (f) void attach(f); e.target.value = ''; }}/>
         <button className="plain" onClick={() => file.current?.click()}><ImagePlus size={17}/>添加图片或文本</button>
-        <span>支持直接拖入文件 · {text.length} 字</span>
+        <span><span role="status">{busy ? '判断中…' : missing?.hint ?? '可以开始判断'}</span> · {text.length} 字</span>
       </div>
       <div className="ask">
         <div className="question-row">
@@ -458,8 +476,8 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
             {choices.map(t => <option value={t.id} key={t.id}>{t.name}</option>)}
           </select>
           <button
-            disabled={!canRun}
-            title={!text.trim() && !image ? '请先输入待判断内容或添加图片' : !active && !custom.trim() ? '请先填写判断问题或选择一个模板' : undefined}
+            disabled={busy || Boolean(missing)}
+            title={missing?.hint}
             className="btn btn-primary run"
             onClick={run}
           ><Zap size={17}/>{busy ? '判断中…' : cloud ? '发送并判断' : '开始判断'}<kbd>Ctrl ↵</kbd></button>
@@ -468,6 +486,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
     </section>}
     {quick && record && <section className="answer">
       <div className="desk-line"><h2>{record.template.name}</h2><small>{record.mode === 'mock' ? '本地模拟' : record.results[0].model} · {date(record.createdAt)}</small></div>
+      {record.mode === 'mock' && <small>仅按文本关键词模拟，无法识别图片或核对译文语义。请人工复核。</small>}
       <p className="source">{record.text}</p>
       {record.image && <img src={record.image} alt="原始图片"/>}
       {record.results.map((result, index) => <ReviewAnswer key={result.id} record={record} index={index}
@@ -533,7 +552,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
               <button className="plain" onClick={() => setEditor({ value: t, id: index < 0 ? t.id : undefined })}>
                 <Pencil size={14}/>{index < 0 ? '编辑' : '复制编辑'}</button>
               {index < 0 && <button className="plain" aria-label={'删除' + t.name} onClick={async () => {
-                if (!confirm('删除模板「' + t.name + '」？版本历史和最佳版本也会删除。已完成的判断和独立测试集会保留。')) return;
+                if (!await confirmAction('删除模板「' + t.name + '」？版本历史和最佳版本也会删除。已完成的判断和独立测试集会保留。')) return;
                 try { await api.deleteScheme(t.id); await reload(); } catch (e) { showError(e); }
               }}><Trash2 size={15}/></button>}
               <button className="plain" onClick={() => useTemplate(t.id)}>使用<ArrowRight size={14}/></button>
@@ -541,7 +560,11 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
           </article>;
         })}
       </div>
-      {!visible.length && <p className="empty">没有匹配的模板，可新建模板或更改筛选条件。</p>}
+      {!visible.length && <p className="empty">
+        {library && (query || filter !== '全部') ? <>没有匹配的模板
+          <button className="plain" onClick={() => { setFilter('全部'); clearSearch(); }}>清除搜索和筛选</button>
+        </> : '暂无模板，可以新建模板。'}
+      </p>}
     </>}
     {!library && <>
       {quick && <div className="desk-line section-title"><h2>最近判断</h2>
@@ -555,7 +578,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
             <small>{h.mode === 'mock' && '模拟 · '}{date(h.createdAt)}</small>
           </button>
           {!quick && <button className="plain" aria-label="删除记录" onClick={async () => {
-            if (!confirm('删除这条本地判断记录和原始材料？独立测试集中的副本会保留。')) return;
+            if (!await confirmAction('删除这条本地判断记录和原始材料？独立测试集中的副本会保留。')) return;
             try {
               await api.deleteQuick(h.id); setHistory(history.filter(item => item.id !== h.id));
               if (record?.id === h.id) setRecord(undefined);
@@ -570,7 +593,7 @@ export function Daily({ page, navigate, schemes, reload, settings, refreshReview
       const saved = await api.saveScheme(value, editor.id);
       await reload();
       if (quick) useTemplate(saved.id);
-      else { setFilter('我的'); setSearch(''); }
+      else if (library) { setFilter('我的'); setLibrarySearch(''); }
     }}/>}
   </main></>;
 }

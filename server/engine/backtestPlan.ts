@@ -1,7 +1,7 @@
 import type { TestCase, TestPlan } from '../../shared/backtest.js';
 import type { ContentBlock, ProcessingScheme, RuleExample } from '../../shared/types.js';
 import type { Rule } from '../../shared/quick.js';
-import { answers, reviewedAnswer } from '../../shared/learning.js';
+import { answers, criteria, reviewedAnswer } from '../../shared/learning.js';
 import { sha256, type WorkbenchDB } from '../db.js';
 import { historyRows, type HistoryRow } from '../templateStats.js';
 import { adapterIdForMode, resolveDecisionModel } from '../adapters/registry.js';
@@ -19,12 +19,6 @@ export const personal = (example: RuleExample) => example.expected !== undefined
 export const redact = (text: string) =>
   applyLocalPiiRedaction(text, { maskPhone: true, maskEmail: true, maskIdCard: true }).text;
 export { canonical };
-
-export function criteria(rule: Rule) {
-  const scale = rule.questionType === 'noul' ? [rule.noulThreshold ?? 0.5, rule.noulCriteria] :
-    rule.questionType === 'score' ? rule.scoreCriteria : rule.choiceCriteria;
-  return JSON.stringify([rule.questionType, rule.instructions.trim(), scale]);
-}
 
 export function restoreInput(db: WorkbenchDB, row: HistoryRow): { input: Input; original: string } | undefined {
   const { quick, result, mode } = row;

@@ -767,6 +767,13 @@ export async function createApp(dbPath?: string) {
   });
 
   // --- Trial Run & Batch Execution ---
+  app.post(['/api/workspaces/:id/trial', '/api/workspaces/:id/batch/start'], (req, res, next) => {
+    if (req.body?.adapterMode !== undefined && req.body.adapterMode !== db.getSettings().adapterMode) {
+      return res.status(409).json({ error: '判断引擎已切换，请刷新后重新确认。' });
+    }
+    next();
+  });
+
   app.post('/api/workspaces/:id/trial', async (req, res) => {
     try {
       const itemIds = Array.isArray(req.body?.itemIds) ? (req.body.itemIds as string[]) : undefined;

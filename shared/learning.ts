@@ -1,5 +1,5 @@
 import type { Rule } from './quick.js';
-import type { ContentBlock, DecisionResult, ProcessingScheme, RuleExample } from './types.js';
+import type { ContentBlock, DecisionResult, DecisionRule, HumanReview, ProcessingScheme, RuleExample } from './types.js';
 
 export function answers(rule: Rule): string[] {
   if (rule.questionType === 'noul') return ['是', '否'];
@@ -20,15 +20,37 @@ export function reviewedAnswer(rule: Rule, result: DecisionResult, raw?: string)
   return answers(rule).includes(value) ? value : undefined;
 }
 
+export function effectiveVerdict(rule: DecisionRule, result: DecisionResult, review?: HumanReview) {
+  const override = review?.status === 'overridden' && review.overrideVerdict.trim();
+  if (rule.questionType !== 'score') {
+    return { label: override || prediction(rule, result) || result.verdictLabel, score: undefined };
+  }
+  if (override) {
+    const value = Number(override);
+    const valid = value >= 0 && value <= answers(rule).length - 1 &&
+      (!rule.templateSource || Number.isInteger(value));
+    return { label: override, score: valid ? value : undefined };
+  }
+  if (!rule.templateSource) return { label: result.verdictLabel, score: result.scoreValue };
+  const label = prediction(rule, result);
+  return { label, score: Number(label) };
+}
+
 export function exampleLabel(ex: RuleExample) {
   return ex.expected !== undefined ? '期望答案 · ' + ex.expected : ex.polarity === 'positive' ? '正例' : '反例';
+}
+
+export function criteria(rule: Rule) {
+  const scale = rule.questionType === 'noul' ? [rule.noulThreshold ?? 0.5, rule.noulCriteria] :
+    rule.questionType === 'score' ? rule.scoreCriteria : rule.choiceCriteria;
+  return JSON.stringify([rule.questionType, rule.instructions.trim(), scale]);
 }
 
 export function exampleDestination(
   schemes: ProcessingScheme[], sourceId: string, templateId: string | undefined, rule: Rule, expected: string,
 ) {
   const compatible = (candidate: Rule) => candidate.key === rule.key &&
-    candidate.questionType === rule.questionType && candidate.instructions === rule.instructions &&
+    criteria(candidate) === criteria(rule) &&
     answers(candidate).includes(expected);
   const candidates = schemes.filter(t => t.rules.some(compatible));
   const target = candidates.find(t => t.id === templateId) ??

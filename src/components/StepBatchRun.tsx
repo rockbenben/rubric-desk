@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import type { BatchRunProgress, MaterialItem } from '../../shared/types';
+import type { AdapterMode, BatchRunProgress, MaterialItem } from '../../shared/types';
 import { api } from '../api';
+import { confirmAction } from '../confirmAction';
 
 interface Props {
   workspaceId: string;
   items: MaterialItem[];
+  adapterMode: AdapterMode;
   onRefresh: () => Promise<void>;
   onNext: () => void;
 }
@@ -16,7 +18,7 @@ interface LogEntry {
   workspaceId?: string;
 }
 
-export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, onNext }) => {
+export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, adapterMode, onRefresh, onNext }) => {
   const [state, setState] = useState<BatchRunProgress | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [error, setError] = useState('');
@@ -47,9 +49,14 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
   }, [onRefresh, workspaceId]);
 
   const start = async (mode: BatchRunProgress['mode']) => {
+    const scope = mode === 'force' ? `重新处理全部 ${items.length} 条材料，包括已完成的条目`
+      : mode === 'retry_failed' ? '重新处理失败或被拦截的条目' : '增量处理，复用输入、引擎和规则均未变的结果';
+    if (adapterMode === 'gemini' && !await confirmAction(
+      `将向 Gemini 发送所选字段、规则与示例，已勾选的附件会原样发送。\n${scope}。确认继续？`,
+    )) return;
     setError('');
     try {
-      await api.startBatch(workspaceId, mode);
+      await api.startBatch(workspaceId, mode, adapterMode);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -178,7 +185,7 @@ export const StepBatchRun: React.FC<Props> = ({ workspaceId, items, onRefresh, o
         <div className="code-box" style={{ minHeight: 150 }}>
           {logs.length === 0
             ? '暂无运行日志。点击上方「开始增量批量处理」即可启动。'
-            : logs.map((l) => `[${l.ts.slice(11, 19)}] [${l.level.toUpperCase()}] ${l.message}`).join('\n')}
+            : logs.map((l) => `[${new Date(l.ts).toLocaleTimeString('zh-CN', { hour12: false })}] [${l.level.toUpperCase()}] ${l.message}`).join('\n')}
         </div>
       </div>
     </div>

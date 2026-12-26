@@ -426,7 +426,7 @@ export const StepRules: React.FC<Props> = ({
                   onChange={(e) => setQuestionType(e.target.value as QuestionType)}
                 >
                   <option value="noul">是非判断 (noul)</option>
-                  <option value="choice">多选分类 (choice)</option>
+                  <option value="choice">单选分类 (choice)</option>
                   <option value="score">量表评分 (score)</option>
                 </select>
               </div>

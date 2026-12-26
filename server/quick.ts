@@ -74,7 +74,7 @@ export function quickRouter(db: WorkbenchDB) {
         }
         return { ...rule, id: uid('q'), key: 'q_' + i, workspaceId: '', version: 1, createdAt, updatedAt: createdAt };
       });
-      const { questions, keyToRule } = compileQuestions(rules);
+      const { questions, keyToRule } = compileQuestions(rules, mode);
       for (const q of Object.values(questions)) q.instructions = redact(q.instructions);
       const response = await createAdapter(settings).evaluate({
         model: resolveDecisionModel(settings), input: image ? input : redact(text), questions,
