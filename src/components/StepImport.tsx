@@ -294,6 +294,11 @@ export const StepImport: React.FC<Props> = ({
     }
   };
 
+  const hasTauriPicker = Boolean(
+    typeof window !== 'undefined' &&
+      (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__?.invoke,
+  );
+
   const handleTauriPickFolder = async () => {
     const tauri = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (cmd: string) => Promise<string | null> } }).__TAURI_INTERNALS__;
     if (!tauri?.invoke) {
@@ -473,9 +478,11 @@ export const StepImport: React.FC<Props> = ({
             <button className="btn btn-soft" disabled={loading || !localPath.trim()} onClick={() => handleScanLocalPath()}>
               {loading ? '读取中...' : '只读扫描路径'}
             </button>
-            <button className="btn" onClick={handleTauriPickFolder}>
-              桌面端选目录
-            </button>
+            {hasTauriPicker && (
+              <button className="btn" disabled={loading || ingesting} onClick={handleTauriPickFolder}>
+                桌面端选目录
+              </button>
+            )}
           </div>
           {scanNote && (
             <div style={{ marginTop: 8, fontSize: 12, color: 'var(--success)' }}>{scanNote}</div>

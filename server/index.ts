@@ -1081,7 +1081,10 @@ if (isDirectRun) {
     const server = app.listen(PORT, '127.0.0.1', () => {
       console.log(`DecisionDesk server listening on 127.0.0.1:${PORT}`);
     });
+    let shuttingDown = false;
     const shutdown = () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       try {
         db.flush();
       } catch {
@@ -1092,5 +1095,10 @@ if (isDirectRun) {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    if (process.env.DECISION_DESK_PARENT_STDIN === '1') {
+      process.stdin.resume();
+      process.stdin.once('end', shutdown);
+      process.stdin.once('close', shutdown);
+    }
   });
 }
