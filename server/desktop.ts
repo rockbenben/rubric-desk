@@ -12,7 +12,7 @@ export async function desktopSession(req: Request, res: Response) {
   // This route precedes CORS. Only the initiating local tab receives the capture stream.
   if (!local.test(req.headers.host ?? '') || req.get('sec-fetch-site') !== 'same-origin' ||
       !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.get('origin') ?? '') ||
-      req.get('x-decision-desk') !== 'shortcuts') {
+      req.get('x-rubric-desk') !== 'shortcuts') {
     res.sendStatus(403);
     return;
   }
@@ -26,7 +26,7 @@ export async function desktopSession(req: Request, res: Response) {
   let dir: string | undefined;
   try {
     const framework = path.join(process.env.SystemRoot!, 'Microsoft.NET', 'Framework64', 'v4.0.30319');
-    dir = await mkdtemp(path.join(tmpdir(), 'decision-desk-'));
+    dir = await mkdtemp(path.join(tmpdir(), 'rubric-desk-'));
     const exe = path.join(dir, 'DesktopCapture.exe');
     const refs = ['UIAutomationClient', 'UIAutomationTypes', 'WindowsBase']
       .map(name => '/reference:' + path.join(framework, 'WPF', name + '.dll'));

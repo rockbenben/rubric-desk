@@ -1,5 +1,5 @@
 {
-  "productName": "DecisionDesk",
+  "productName": "RubricDesk",
   "version": "0.1.0",
   "identifier": "app.materialdesk.workbench",
   "build": {
@@ -11,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "DecisionDesk — AI 工作判断助手",
+        "title": "RubricDesk — 本地 AI 判断与批量评估工作台",
         "width": 1280,
         "height": 860,
         "minWidth": 960,

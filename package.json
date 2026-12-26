@@ -1,8 +1,8 @@
 {
-  "name": "decision-desk",
+  "name": "rubric-desk",
   "version": "0.1.0",
   "private": true,
-  "description": "Local-first AI decision workbench powered by Gemini Decision 2",
+  "description": "RubricDesk — Local-first AI decision and batch evaluation workbench powered by Gemini Decision 2",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

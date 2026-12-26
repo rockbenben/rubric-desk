@@ -95,7 +95,7 @@ export async function createApp(dbPath?: string) {
 
   // --- Health & Settings ---
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, engine: 'decision-desk', defaultModel: 'gemini-decision-2' });
+    res.json({ ok: true, engine: 'rubric-desk', defaultModel: 'gemini-decision-2' });
   });
 
   const maskKey = (k?: string) => (k && k.trim() ? `${k.slice(0, 6)}...${k.slice(-4)}` : '');
@@ -857,11 +857,11 @@ export async function createApp(dbPath?: string) {
       results: db.listDecisionResults(ws.id).filter((r) => allowedIds.has(r.itemId)),
       reviews: db.listHumanReviews(ws.id).filter((r) => allowedIds.has(r.itemId)),
     };
-    const safeName = ws.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'decision-desk';
+    const safeName = ws.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'rubric-desk';
     const setAttachment = (ext: string) => {
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="decision-desk.${ext}"; filename*=UTF-8''${encodeURIComponent(safeName)}.${ext}`,
+        `attachment; filename="rubric-desk.${ext}"; filename*=UTF-8''${encodeURIComponent(safeName)}.${ext}`,
       );
     };
 
@@ -1067,7 +1067,7 @@ export async function createApp(dbPath?: string) {
   });
 
   // Serve built frontend if dist/ exists
-  const distDir = process.env.DECISION_DESK_DIST_DIR || path.resolve(process.cwd(), 'dist');
+  const distDir = process.env.RUBRIC_DESK_DIST_DIR || process.env.DECISION_DESK_DIST_DIR || path.resolve(process.cwd(), 'dist');
   if (fs.existsSync(distDir)) {
     app.use(express.static(distDir));
     app.get('/{*splat}', (_req, res) => {
@@ -1086,7 +1086,7 @@ if (isDirectRun) {
   const PORT = Number(process.env.PORT || 3052);
   createApp().then(({ app, db }) => {
     const server = app.listen(PORT, '127.0.0.1', () => {
-      console.log(`DecisionDesk server listening on 127.0.0.1:${PORT}`);
+      console.log(`RubricDesk server listening on 127.0.0.1:${PORT}`);
     });
     let shuttingDown = false;
     const shutdown = () => {
@@ -1102,7 +1102,7 @@ if (isDirectRun) {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
-    if (process.env.DECISION_DESK_PARENT_STDIN === '1') {
+    if (process.env.RUBRIC_DESK_PARENT_STDIN === '1' || process.env.DECISION_DESK_PARENT_STDIN === '1') {
       process.stdin.resume();
       process.stdin.once('end', shutdown);
       process.stdin.once('close', shutdown);

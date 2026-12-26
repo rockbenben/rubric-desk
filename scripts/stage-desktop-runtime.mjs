@@ -15,7 +15,7 @@ fs.cpSync(path.join(root, 'dist-server', 'shared'), path.join(runtimeDir, 'dist-
 
 fs.writeFileSync(
   path.join(runtimeDir, 'package.json'),
-  JSON.stringify({ name: 'decision-desk-runtime', private: true, type: 'module' }, null, 2) + '\n',
+  JSON.stringify({ name: 'rubric-desk-runtime', private: true, type: 'module' }, null, 2) + '\n',
 );
 
 const seen = new Set();

@@ -279,9 +279,13 @@ export default function App() {
       <header className="desk-header">
         <div className="wordmark">
           <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
-            <path fill="currentColor" d="M3 8Q3 2 9 2H18A16 16 0 1 1 18 34H9Q3 34 3 28Z"/>
-            <path d="m10 18 5 5 11-12" stroke="white" fill="none" strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round"/>
-          </svg>DecisionDesk
+            <rect x="2" y="2" width="32" height="32" rx="9" fill="currentColor"/>
+            <rect x="6.5" y="10.5" width="9.5" height="2.8" rx="1.4" fill="white"/>
+            <rect x="6.5" y="16.6" width="6.5" height="2.8" rx="1.4" fill="white" opacity="0.72"/>
+            <rect x="6.5" y="22.7" width="8" height="2.8" rx="1.4" fill="white" opacity="0.72"/>
+            <circle cx="23" cy="18.5" r="6.8" fill="white"/>
+            <path d="M19.8 18.7 22 20.9 26.3 16.3" stroke="currentColor" fill="none" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"/>
+          </svg>RubricDesk
         </div>
         <nav aria-label="主导航">
           {([['quick', '快速判断', Zap], ['library', '模板库', LayoutGrid], ['batch', '批量处理', Layers],

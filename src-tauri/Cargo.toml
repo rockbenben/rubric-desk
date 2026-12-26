@@ -1,12 +1,12 @@
 [package]
-name = "decision-desk"
+name = "rubric-desk"
 version = "0.1.0"
-description = "DecisionDesk — Local-first AI decision workbench powered by Gemini Decision 2"
-authors = ["DecisionDesk"]
+description = "RubricDesk — Local-first AI decision and batch evaluation workbench powered by Gemini Decision 2"
+authors = ["RubricDesk"]
 edition = "2021"
 
 [lib]
-name = "decisiondesk_lib"
+name = "rubricdesk_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

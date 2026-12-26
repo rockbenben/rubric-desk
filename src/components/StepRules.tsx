@@ -271,7 +271,7 @@ export const StepRules: React.FC<Props> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `decision-desk-scheme-${Date.now()}.json`;
+    a.download = `rubric-desk-scheme-${Date.now()}.json`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setMsg('已导出方案 JSON 文件，可在其他工作区导入复用。');

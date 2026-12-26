@@ -1,6 +1,6 @@
-# DecisionDesk — AI 工作判断助手
+# RubricDesk — 本地 AI 判断与批量评估工作台
 
-DecisionDesk（`decision-desk`）用 Gemini Decision 2 辅助日常筛选、分类、评分和复核。可以随手判断一条消息，也可以用相同的模板处理整批材料。
+RubricDesk（`rubric-desk`）用 Gemini Decision 2 辅助日常筛选、分类、评分和复核。可以随手判断一条消息，也可以用相同的模板处理整批材料。
 
 ## 日常使用
 
@@ -214,7 +214,7 @@ DecisionDesk（`decision-desk`）用 Gemini Decision 2 辅助日常筛选、分�
 
 ## Windows 全局快捷键
 
-在 64 位 Windows 10/11 上用 `npm run dev` 或构建后的 `npm start` 启动，在本机浏览器通过 `localhost` 或 `127.0.0.1` 打开。建议单独打开一个窗口并保持 DecisionDesk 标签页处于选中状态。在「快速判断」里点「开启本次会话」，看到「已启用」后即可切到其他应用。
+在 64 位 Windows 10/11 上用 `npm run dev` 或构建后的 `npm start` 启动，在本机浏览器通过 `localhost` 或 `127.0.0.1` 打开。建议单独打开一个窗口并保持 RubricDesk 标签页处于选中状态。在「快速判断」里点「开启本次会话」，看到「已启用」后即可切到其他应用。
 
 | 操作 | 作用 |
 | --- | --- |

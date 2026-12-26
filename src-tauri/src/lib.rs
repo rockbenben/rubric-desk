@@ -134,7 +134,7 @@ struct ManagedBackend {
 struct BackendProcess(Mutex<Option<ManagedBackend>>);
 
 #[cfg(any(not(debug_assertions), test))]
-fn probe_decision_desk(port: u16) -> bool {
+fn probe_rubric_desk(port: u16) -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
         return false;
@@ -151,7 +151,7 @@ fn probe_decision_desk(port: u16) -> bool {
     match stream.read(&mut buf) {
         Ok(n) if n > 0 => {
             let text = String::from_utf8_lossy(&buf[..n]);
-            text.contains("200 OK") && text.contains("decision-desk")
+            text.contains("200 OK") && text.contains("rubric-desk")
         }
         _ => false,
     }
@@ -161,12 +161,12 @@ fn probe_decision_desk(port: u16) -> bool {
 fn find_existing_backend_port(port_file: &Path) -> Option<u16> {
     if let Ok(raw) = std::fs::read_to_string(port_file) {
         if let Ok(port) = raw.trim().parse::<u16>() {
-            if port > 0 && probe_decision_desk(port) {
+            if port > 0 && probe_rubric_desk(port) {
                 return Some(port);
             }
         }
     }
-    if probe_decision_desk(3052) {
+    if probe_rubric_desk(3052) {
         return Some(3052);
     }
     None
@@ -187,7 +187,7 @@ fn pick_free_port() -> u16 {
 fn wait_for_server(port: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if probe_decision_desk(port) {
+        if probe_rubric_desk(port) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(60));
@@ -234,7 +234,7 @@ fn acquire_spawn_lock(lock_path: &Path) -> Option<SpawnLockGuard> {
 }
 
 fn shutdown_backend(mut backend: ManagedBackend) {
-    // Closing stdin signals Node (DECISION_DESK_PARENT_STDIN=1) to flush SQLite and exit cleanly.
+    // Closing stdin signals Node (RUBRIC_DESK_PARENT_STDIN=1) to flush SQLite and exit cleanly.
     drop(backend.child.stdin.take());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let mut exited = false;
@@ -325,9 +325,9 @@ pub fn run() {
                         .current_dir(&runtime_dir)
                         .stdin(Stdio::piped())
                         .env("PORT", port.to_string())
-                        .env("DECISION_DESK_DB_PATH", &db_path)
-                        .env("DECISION_DESK_DIST_DIR", runtime_dir.join("dist"))
-                        .env("DECISION_DESK_PARENT_STDIN", "1");
+                        .env("RUBRIC_DESK_DB_PATH", &db_path)
+                        .env("RUBRIC_DESK_DIST_DIR", runtime_dir.join("dist"))
+                        .env("RUBRIC_DESK_PARENT_STDIN", "1");
 
                     #[cfg(target_os = "windows")]
                     cmd.creation_flags(0x08000000);
@@ -379,7 +379,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building DecisionDesk desktop app")
+        .expect("error while building RubricDesk desktop app")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 let backend = {
@@ -411,14 +411,14 @@ mod tests {
     }
 
     #[test]
-    fn probe_decision_desk_detects_matching_health_endpoint() {
+    fn probe_rubric_desk_detects_matching_health_endpoint() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut req = [0u8; 256];
                 let _ = stream.read(&mut req);
-                let body = r#"{"ok":true,"engine":"decision-desk"}"#;
+                let body = r#"{"ok":true,"engine":"rubric-desk"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -427,7 +427,7 @@ mod tests {
                 let _ = stream.write_all(resp.as_bytes());
             }
         });
-        assert!(probe_decision_desk(port));
+        assert!(probe_rubric_desk(port));
         let _ = handle.join();
     }
 
@@ -435,13 +435,13 @@ mod tests {
     fn find_existing_backend_port_reads_live_port_file() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let port_file = std::env::temp_dir().join(format!("dd-port-test-{port}.txt"));
+        let port_file = std::env::temp_dir().join(format!("rd-port-test-{port}.txt"));
         std::fs::write(&port_file, port.to_string()).unwrap();
         let handle = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut req = [0u8; 256];
                 let _ = stream.read(&mut req);
-                let body = r#"{"ok":true,"engine":"decision-desk"}"#;
+                let body = r#"{"ok":true,"engine":"rubric-desk"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),

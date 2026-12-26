@@ -255,7 +255,7 @@ export const api = {
     const disposition = resp.headers.get('Content-Disposition') || '';
     const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
     const plainMatch = disposition.match(/filename="([^"]+)"/i);
-    let filename = `decision-desk.${format}`;
+    let filename = `rubric-desk.${format}`;
     if (utf8Match) {
       try {
         filename = decodeURIComponent(utf8Match[1]);

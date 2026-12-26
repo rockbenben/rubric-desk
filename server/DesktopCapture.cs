@@ -15,7 +15,7 @@ sealed class SelectionOverlay : Form
 
     public SelectionOverlay()
     {
-        Text = "DecisionDesk - Select region";
+        Text = "RubricDesk - Select region";
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         Bounds = SystemInformation.VirtualScreen;
@@ -90,7 +90,7 @@ sealed class DesktopCapture : NativeWindow
         var window = GetForegroundWindow();
         var title = new StringBuilder(256);
         GetWindowText(window, title, title.Capacity);
-        if (title.ToString().Contains("DecisionDesk")) app.desk = window;
+        if (title.ToString().Contains("RubricDesk")) app.desk = window;
         // Stop on a broken parent pipe, even if the server exited unexpectedly.
         var lifetime = new Thread(() => { Console.ReadLine(); Environment.Exit(0); });
         lifetime.IsBackground = true;

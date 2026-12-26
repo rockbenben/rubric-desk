@@ -30,7 +30,7 @@ export function DesktopShortcuts({ onCapture }: { onCapture: (value: Capture) =>
     setError('');
     try {
       const response = await fetch('/api/desktop/shortcuts', {
-        method: 'POST', headers: { 'X-Decision-Desk': 'shortcuts' }, signal: controller.signal,
+        method: 'POST', headers: { 'X-Rubric-Desk': 'shortcuts' }, signal: controller.signal,
       });
       if (!response.ok || !response.body) throw new Error('请在 Windows 本机用 localhost 或 127.0.0.1 打开。');
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();

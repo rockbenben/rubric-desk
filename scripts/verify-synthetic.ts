@@ -55,7 +55,7 @@ import { findProviderPreset, PROVIDER_PRESETS } from '../shared/providerPresets.
 import { exportAsCsv, exportAsJson, exportAsMarkdown, exportAsXlsx } from '../server/exporters/index.js';
 
 async function main() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'decision-desk-verify-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubric-desk-verify-'));
   const dbPath = path.join(tmpDir, 'verify.sqlite');
   const db = new WorkbenchDB(dbPath);
   await db.init();
@@ -1150,7 +1150,7 @@ async function main() {
     assert.equal((await call('desktop/shortcuts', {})).status, 403);
     const denied = await fetch(`http://127.0.0.1:${address.port}/api/desktop/shortcuts`, {
       method: 'POST',
-      headers: { Origin: 'https://example.invalid', 'X-Decision-Desk': 'shortcuts', 'Sec-Fetch-Site': 'cross-site' },
+      headers: { Origin: 'https://example.invalid', 'X-Rubric-Desk': 'shortcuts', 'Sec-Fetch-Site': 'cross-site' },
     });
     assert.equal(denied.status, 403);
     assert.equal(denied.headers.get('access-control-allow-origin'), null);
