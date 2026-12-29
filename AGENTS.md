@@ -13,11 +13,13 @@ RubricDesk is a local-first workbench for quick decisions, reusable templates, a
 
 Use Node.js 22.12 or newer. Run these commands from the repository root.
 
-- `npm install` installs dependencies.
+- `npm ci` installs the locked dependencies; use `npm install` only when changing dependencies.
 - `npm run dev` starts Express and Vite. Open `http://localhost:5173`. Vite proxies `/api` to port 3052 by default.
 - `npm run typecheck` checks both TypeScript configurations without emitting files.
+- `npm run verify:i18n` checks the localized UI message catalog and its coverage.
 - `npm run build` writes the web app to `dist/` and compiled server code to `dist-server/`.
 - `npm start` runs the compiled server after a build.
+- `npm run tauri:dev` starts the source-mode desktop shell. Its dev-only configuration excludes the release runtime resources, so it does not require staging a package first.
 
 ## Coding Style
 
@@ -25,7 +27,11 @@ Use strict TypeScript, two-space indentation, single quotes, and semicolons. Use
 
 ## Testing
 
-Before opening a PR, run `npm run typecheck`, `npm run build`, then `npm run verify:synthetic`. The last command runs `scripts/verify-synthetic.ts` with Node strict assertions, a temporary SQLite database, and a local mock adapter. Add regression cases there using synthetic inputs and explicit expected results. No numeric coverage threshold is configured.
+Before opening a PR, run `npm run typecheck`, `npm run verify:i18n`, `npm run build`, and `npm run verify:synthetic`. The last command runs `scripts/verify-synthetic.ts` with Node strict assertions, a temporary SQLite database, and a local mock adapter. Add regression cases there using synthetic inputs and explicit expected results. No numeric coverage threshold is configured. Do not run `scripts/verify-presets.ts` in CI: it calls a real paid model.
+
+For desktop changes on Windows x64, run `npm run tauri:build:ci` using the locked Tauri CLI. It builds and stages the exact runtime before producing the NSIS installer. Then run `node scripts/verify-desktop-runtime.mjs --installer` (requires 7-Zip, included on GitHub Windows runners; extracts the actual package without installing it), `cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`, and `cargo test --locked --manifest-path src-tauri/Cargo.toml`. To check native code without packaging, first build and stage the desktop runtime with `npm run build` and `node scripts/stage-desktop-runtime.mjs`, then run `cargo check --release --locked --manifest-path src-tauri/Cargo.toml`.
+
+CI uses locked dependencies, Node 26, a Linux web verification job followed by a Windows x64 desktop packaging job. Clippy runs with the dev-only configuration before staging, so missing release resources cannot break a source-mode build. Only successful native checks may upload an unsigned installer as a temporary CI artifact; CI does not create tags, publish GitHub Releases, or certify untested desktop platforms. The platform scope and conditions for a public release are recorded in `.desktop-policy.json`.
 
 Keep API keys and local `data/` files out of commits. Preserve read-only source snapshots and apply redaction only to outbound copies.
 

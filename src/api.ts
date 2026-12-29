@@ -1,3 +1,5 @@
+import * as i18n from './i18n';
+import type { LocalRuleSummary } from '../shared/i18n-core';
 import type { SupplementPlan, SupplementEvent, ValidationScore, CriteriaApproval, HoldoutInfo, RankingPlan, RankingEvent, TestEvent, TestPlan } from '../shared/backtest';
 import type { DailyReviews, PriorityReview, DeclineSettings, ExamplePool, TemplateStats } from '../shared/learning';
 import type { QuickInput, QuickRecord } from '../shared/quick';
@@ -30,7 +32,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error((data as { error?: string }).error || `请求失败 (${resp.status})`);
+    throw i18n.error((data as { error?: string }).error || i18n.message("请求失败 ({0})", resp.status));
   }
   return data as T;
 }
@@ -38,19 +40,19 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 async function readEvents<T extends TestEvent | RankingEvent | SupplementEvent>(response: Response, emit: (event: T) => void) {
   if (!response.ok || !response.body) {
     const data = await response.json().catch(() => ({})) as { error?: string };
-    throw new Error(data.error || `无法启动回测 (${response.status})。`);
+    throw i18n.error(data.error || i18n.message("无法启动回测 ({0})。", response.status));
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
   while (true) {
     const { done, value } = await reader.read();
-    if (done) throw new Error('连接已中断，请重新回测。');
+    if (done) throw i18n.error(i18n.message("连接已中断，请重新回测。"));
     const lines = (pending + value).split('\n');
     pending = lines.pop()!;
     for (const line of lines) {
       if (!line.trim()) continue;
       const event: T = JSON.parse(line);
-      if ('error' in event) throw new Error(event.error);
+      if ('error' in event) throw i18n.error(event.error);
       emit(event);
       if ('summary' in event || 'report' in event || 'ranking' in event || 'validated' in event) return;
     }
@@ -176,7 +178,7 @@ export const api = {
     }),
   deleteRule: (ruleId: string) => request<{ ok: boolean }>(`/api/rules/${ruleId}`, { method: 'DELETE' }),
   synthesizeRules: (workspaceId: string, goal: string, applyNow = true) =>
-    request<{ summary: string; engineUsed?: string; domainScene?: string; needsCustomCategories?: boolean; rules: DecisionRule[] }>(`/api/workspaces/${workspaceId}/synthesize-rules`, {
+    request<{ summary: string; localSummary?: LocalRuleSummary; externalFailure?: string; engineUsed?: string; domainScene?: string; needsCustomCategories?: boolean; rules: DecisionRule[] }>(`/api/workspaces/${workspaceId}/synthesize-rules`, {
       method: 'POST',
       body: JSON.stringify({ goal, applyNow }),
     }),
@@ -246,11 +248,11 @@ export const api = {
     const resp = await fetch(`/api/workspaces/${workspaceId}/export`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ format, ...(itemIds !== undefined ? { itemIds } : {}) }),
+      body: JSON.stringify({ format, locale: i18n.getLocale(), ...(itemIds !== undefined ? { itemIds } : {}) }),
     });
     if (!resp.ok) {
       const data = await resp.json().catch(() => ({})) as { error?: string };
-      throw new Error(data.error || `导出失败 (${resp.status})`);
+      throw i18n.error(data.error || i18n.message("导出失败 ({0})", resp.status));
     }
     const disposition = resp.headers.get('Content-Disposition') || '';
     const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);

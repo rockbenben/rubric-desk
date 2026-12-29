@@ -1,13 +1,15 @@
+import { formatMessage, type Locale, type MessageKey } from '../../shared/i18n-core.js';
 import * as XLSX from 'xlsx';
 import { effectiveVerdict } from '../../shared/learning.js';
 import type { DecisionResult, DecisionRule, HumanReview, MaterialItem } from '../../shared/types.js';
 
 const XLSX_MAX_CELL_CHARS = 32767;
-const XLSX_TRUNCATED_SUFFIX = '\n…（内容超过 Excel 单元格 32767 字符上限已截断，完整正文请导出 CSV 或 JSON）';
+const reportT = (locale: Locale, key: MessageKey, ...args: unknown[]) => formatMessage(locale, key, ...args);
 
-function xlsxCellText(value: string): string {
+function xlsxCellText(value: string, locale: Locale): string {
+  const suffix = '\n' + reportT(locale, '…（内容超过 Excel 单元格 32767 字符上限已截断，完整正文请导出 CSV 或 JSON）');
   if (value.length <= XLSX_MAX_CELL_CHARS) return value;
-  return value.slice(0, XLSX_MAX_CELL_CHARS - XLSX_TRUNCATED_SUFFIX.length) + XLSX_TRUNCATED_SUFFIX;
+  return value.slice(0, XLSX_MAX_CELL_CHARS - suffix.length) + suffix;
 }
 
 function uniqueNames(names: string[], separator: string): string[] {
@@ -26,8 +28,8 @@ function uniqueNames(names: string[], separator: string): string[] {
   });
 }
 
-function uniqueRuleLabels(rules: DecisionRule[]): string[] {
-  return uniqueNames(rules.map(rule => rule.name || rule.key || '规则'), ' #');
+function uniqueRuleLabels(rules: DecisionRule[], locale: Locale): string[] {
+  return uniqueNames(rules.map(rule => rule.name || rule.key || reportT(locale, '规则')), ' #');
 }
 
 function csvEscape(value: string): string {
@@ -45,23 +47,24 @@ export interface ExportBundle {
   reviews: HumanReview[];
 }
 
-export function exportAsCsv(bundle: ExportBundle): string {
+export function exportAsCsv(bundle: ExportBundle, locale: Locale = 'zh-CN'): string {
+  const t = (key: MessageKey, ...args: unknown[]) => reportT(locale, key, ...args);
   const { items, rules, results, reviews } = bundle;
   const resultMap = new Map<string, DecisionResult>();
   for (const r of results) resultMap.set(`${r.itemId}:${r.ruleId}`, r);
   const reviewMap = new Map<string, HumanReview>();
   for (const rev of reviews) reviewMap.set(`${rev.itemId}:${rev.ruleId}`, rev);
 
-  const ruleLabels = uniqueRuleLabels(rules);
-  const headers = ['条目ID', '标题', '来源路径', '状态', '正文内容'];
+  const ruleLabels = uniqueRuleLabels(rules, locale);
+  const headers = [t('条目ID'), t('标题'), t('来源路径'), t('状态'), t('正文内容')];
   rules.forEach((_rule, idx) => {
     const label = ruleLabels[idx];
     headers.push(
-      `${label}（最终结论）`,
-      `${label}（AI判定）`,
-      `${label}（置信度）`,
-      `${label}（人工复核状态）`,
-      `${label}（人工备注）`,
+      t('{0}（最终结论）', label),
+      t('{0}（AI判定）', label),
+      t('{0}（置信度）', label),
+      t('{0}（人工复核状态）', label),
+      t('{0}（人工备注）', label),
     );
   });
 
@@ -77,7 +80,7 @@ export function exportAsCsv(bundle: ExportBundle): string {
         finalVerdict,
         aiVerdict,
         res ? `${Math.round(res.confidence * 100)}%` : '',
-        rev ? rev.status : '未复核',
+        rev ? rev.status : t('未复核'),
         rev ? rev.note : '',
       );
     }
@@ -86,7 +89,9 @@ export function exportAsCsv(bundle: ExportBundle): string {
   return '\uFEFF' + lines.join('\r\n');
 }
 
-export function exportAsXlsx(bundle: ExportBundle): Buffer {
+export function exportAsXlsx(bundle: ExportBundle, locale: Locale = 'zh-CN'): Buffer {
+  const t = (key: MessageKey, ...args: unknown[]) => reportT(locale, key, ...args);
+  const cell = (value: string) => xlsxCellText(value, locale);
   const { items, rules, results, reviews } = bundle;
   const resultMap = new Map<string, DecisionResult>();
   for (const r of results) resultMap.set(`${r.itemId}:${r.ruleId}`, r);
@@ -94,14 +99,14 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
   for (const rev of reviews) reviewMap.set(`${rev.itemId}:${rev.ruleId}`, rev);
 
   // Sheet 1: Detailed results
-  const ruleLabels = uniqueRuleLabels(rules);
+  const ruleLabels = uniqueRuleLabels(rules, locale);
   const detailRows: Record<string, string | number>[] = items.map((item) => {
     const row: Record<string, string | number> = {
-      条目ID: item.id,
-      标题: xlsxCellText(item.title),
-      来源路径: xlsxCellText(item.sourcePath),
-      状态: item.status,
-      正文内容: xlsxCellText(item.primaryText),
+      [t('条目ID')]: item.id,
+      [t('标题')]: cell(item.title),
+      [t('来源路径')]: cell(item.sourcePath),
+      [t('状态')]: item.status,
+      [t('正文内容')]: cell(item.primaryText),
     };
     rules.forEach((rule, idx) => {
       const label = ruleLabels[idx];
@@ -110,11 +115,11 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
       const aiVerdict = res ? res.verdictLabel : '';
       const finalVerdict =
         rev && rev.status === 'overridden' && rev.overrideVerdict ? rev.overrideVerdict : aiVerdict;
-      row[`${label}（最终结论）`] = xlsxCellText(finalVerdict);
-      row[`${label}（AI判定）`] = xlsxCellText(aiVerdict);
-      row[`${label}（置信度）`] = res ? `${Math.round(res.confidence * 100)}%` : '';
-      row[`${label}（人工复核）`] = rev ? (rev.status === 'overridden' ? '已改判' : '已确认') : '未复核';
-      row[`${label}（人工备注）`] = xlsxCellText(rev ? rev.note : '');
+      row[t('{0}（最终结论）', label)] = cell(finalVerdict);
+      row[t('{0}（AI判定）', label)] = cell(aiVerdict);
+      row[t('{0}（置信度）', label)] = res ? `${Math.round(res.confidence * 100)}%` : '';
+      row[t('{0}（人工复核）', label)] = rev ? (rev.status === 'overridden' ? t('已改判') : t('已确认')) : t('未复核');
+      row[t('{0}（人工备注）', label)] = cell(rev ? rev.note : '');
     });
     return row;
   });
@@ -122,7 +127,7 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
   // Sheet 2: Per-rule summary distribution
   const summaryRows: Record<string, string | number>[] = [];
   rules.forEach((rule, idx) => {
-    const ruleLabel = xlsxCellText(ruleLabels[idx]);
+    const ruleLabel = cell(ruleLabels[idx]);
     const ruleResults = results.filter((r) => r.ruleId === rule.id);
     const counts = new Map<string, number>();
     let scoreSum = 0;
@@ -141,24 +146,24 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
     const avgScore = scoreCount > 0 ? Number((scoreSum / scoreCount).toFixed(2)) : '-';
     if (counts.size === 0) {
       summaryRows.push({
-        规则名称: ruleLabel,
-        判断类型: rule.questionType,
-        已评条目数: 0,
-        结论项: '暂无结果',
-        数量: 0,
-        占比: '0%',
-        平均分: avgScore,
+        [t('规则名称')]: ruleLabel,
+        [t('判断类型')]: rule.questionType,
+        [t('已评条目数')]: 0,
+        [t('结论项')]: t('暂无结果'),
+        [t('数量')]: 0,
+        [t('占比')]: '0%',
+        [t('平均分')]: avgScore,
       });
     } else {
       for (const [label, count] of Array.from(counts.entries()).sort((a, b) => b[1] - a[1])) {
         summaryRows.push({
-          规则名称: ruleLabel,
-          判断类型: rule.questionType,
-          已评条目数: ruleResults.length,
-          结论项: xlsxCellText(label),
-          数量: count,
-          占比: `${Math.round((count / Math.max(1, ruleResults.length)) * 100)}%`,
-          平均分: avgScore,
+          [t('规则名称')]: ruleLabel,
+          [t('判断类型')]: rule.questionType,
+          [t('已评条目数')]: ruleResults.length,
+          [t('结论项')]: cell(label),
+          [t('数量')]: count,
+          [t('占比')]: `${Math.round((count / Math.max(1, ruleResults.length)) * 100)}%`,
+          [t('平均分')]: avgScore,
         });
       }
     }
@@ -166,7 +171,7 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
 
   const wb = XLSX.utils.book_new();
   const detailSheet = XLSX.utils.json_to_sheet(
-    detailRows.length > 0 ? detailRows : [{ 提示: '当前无可导出的材料条目' }],
+    detailRows.length > 0 ? detailRows : [{ [t('提示')]: t('当前无可导出的材料条目') }],
   );
   detailSheet['!cols'] = [
     { wch: 18 },
@@ -176,10 +181,10 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
     { wch: 48 },
     ...rules.flatMap(() => [{ wch: 18 }, { wch: 18 }, { wch: 10 }, { wch: 12 }, { wch: 22 }]),
   ];
-  XLSX.utils.book_append_sheet(wb, detailSheet, '处理结果明细');
+  XLSX.utils.book_append_sheet(wb, detailSheet, t('处理结果明细'));
 
   const summarySheet = XLSX.utils.json_to_sheet(
-    summaryRows.length > 0 ? summaryRows : [{ 提示: '当前无规则统计数据' }],
+    summaryRows.length > 0 ? summaryRows : [{ [t('提示')]: t('当前无规则统计数据') }],
   );
   summarySheet['!cols'] = [
     { wch: 24 },
@@ -190,7 +195,7 @@ export function exportAsXlsx(bundle: ExportBundle): Buffer {
     { wch: 10 },
     { wch: 10 },
   ];
-  XLSX.utils.book_append_sheet(wb, summarySheet, '规则结论统计');
+  XLSX.utils.book_append_sheet(wb, summarySheet, t('规则结论统计'));
 
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
 }
@@ -247,7 +252,8 @@ export function exportAsJson(bundle: ExportBundle): string {
   return JSON.stringify({ exportedAt: new Date().toISOString(), count: records.length, items: records }, null, 2);
 }
 
-export function exportAsMarkdown(bundle: ExportBundle, workspaceName: string): string {
+export function exportAsMarkdown(bundle: ExportBundle, workspaceName: string, locale: Locale = 'zh-CN'): string {
+  const t = (key: MessageKey, ...args: unknown[]) => reportT(locale, key, ...args);
   const { items, rules, results, reviews } = bundle;
   const resultMap = new Map<string, DecisionResult>();
   for (const r of results) resultMap.set(`${r.itemId}:${r.ruleId}`, r);
@@ -255,29 +261,29 @@ export function exportAsMarkdown(bundle: ExportBundle, workspaceName: string): s
   for (const rev of reviews) reviewMap.set(`${rev.itemId}:${rev.ruleId}`, rev);
 
   const lines: string[] = [
-    `# ${workspaceName} — AI 材料处理导出报告`,
+    `# ${t('{0} — AI 材料处理导出报告', workspaceName)}`,
     '',
-    `- 导出时间：${new Date().toISOString()}`,
-    `- 材料总数：${items.length}`,
-    `- 规则数量：${rules.length}`,
-    `- 人工复核记录：${reviews.length}`,
+    `- ${t('导出时间：{0}', new Date().toISOString())}`,
+    `- ${t('材料总数：{0}', items.length)}`,
+    `- ${t('规则数量：{0}', rules.length)}`,
+    `- ${t('人工复核记录：{0}', reviews.length)}`,
     '',
-    '## 结果明细',
+    '## ' + t('结果明细'),
     '',
   ];
 
   items.forEach((item, idx) => {
     lines.push(`### ${idx + 1}. ${item.title}`);
-    lines.push(`- 来源：\`${item.sourcePath}\` | 状态：${item.status}`);
-    lines.push(`- 内容摘要：${item.primaryText.replace(/\n+/g, ' ').slice(0, 180)}`);
+    lines.push(`- ${t('来源：{0} | 状态：{1}', '`' + item.sourcePath + '`', item.status)}`);
+    lines.push(`- ${t('内容摘要：{0}', item.primaryText.replace(/\n+/g, ' ').slice(0, 180))}`);
     for (const rule of rules) {
       const res = resultMap.get(`${item.id}:${rule.id}`);
       const rev = reviewMap.get(`${item.id}:${rule.id}`);
-      const aiStr = res ? `${res.verdictLabel}（置信度 ${Math.round(res.confidence * 100)}%）` : '未评估';
+      const aiStr = res ? t('{0}（置信度 {1}%）', res.verdictLabel, Math.round(res.confidence * 100)) : t('未评估');
       const revStr = rev
-        ? ` → 人工复核：${rev.status === 'overridden' ? rev.overrideVerdict : rev.status}${rev.note ? `（${rev.note}）` : ''}`
+        ? t(' → 人工复核：{0}{1}', rev.status === 'overridden' ? rev.overrideVerdict : rev.status, rev.note ? t('（{0}）', rev.note) : '')
         : '';
-      lines.push(`- **${rule.name}**：${aiStr}${revStr}`);
+      lines.push(`- **${rule.name}**${t('：')}${aiStr}${revStr}`);
     }
     lines.push('');
   });

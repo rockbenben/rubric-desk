@@ -1,5 +1,7 @@
 import { analyzeDecline } from '../server/declineAnalysis.js';
 import { confirmAction } from '../src/confirmAction.js';
+import { createLatestFileRead } from '../shared/latestFileRead.js';
+import { createWorkspaceSelection, selectedWorkspaceDetail } from '../shared/workspaceSelection.js';
 import { inputCoverage } from '../shared/inputCoverage.js';
 import { reviewTrends } from '../server/reviewTrends.js';
 import { dailyReviews } from '../server/engine/dailyReviews.js';
@@ -60,6 +62,43 @@ async function main() {
   const db = new WorkbenchDB(dbPath);
   await db.init();
   const runner = new BatchRunner(db);
+
+  // The same request fence guards both global drop routing and attachment
+  // reading, including slow success, slow failure and an explicit reset.
+  const readFence = createLatestFileRead();
+  const firstRead = readFence.begin();
+  const latestRead = readFence.begin();
+  assert.equal(firstRead.isCurrent(), false);
+  assert.equal(latestRead.isCurrent(), true);
+  assert.equal(readFence.isCurrent(firstRead.id), false);
+  assert.equal(readFence.isCurrent(latestRead.id), true);
+  assert.ok(latestRead.id > firstRead.id);
+  readFence.invalidate();
+  assert.equal(latestRead.isCurrent(), false);
+  assert.equal(readFence.begin().isCurrent(), true);
+  // Reproduce changing the dropdown from a loaded A to B before B's request
+  // resolves. Rename, delete, and steps receive only the guarded detail.
+  const selection = createWorkspaceSelection();
+  const detailA = { workspace: { id: 'A', name: 'Original A' } };
+  const detailB = { workspace: { id: 'B', name: 'Target B' } };
+  selection.select('A');
+  const pendingA = selection.begin('A')!;
+  assert.equal(selectedWorkspaceDetail(selection.selectedId, detailA), detailA);
+  selection.select('B');
+  assert.equal(selectedWorkspaceDetail(selection.selectedId, detailA), null);
+  assert.equal(pendingA.isCurrent(), false); // stale success or error ignored
+  assert.equal(selection.begin('A'), null); // old component cannot launch another load
+  const failedB = selection.begin('B')!;
+  assert.equal(failedB.isCurrent(), true); // current failure may show Retry
+  assert.equal(selectedWorkspaceDetail(selection.selectedId, detailA), null);
+  const retryB = selection.begin('B')!;
+  assert.equal(failedB.isCurrent(), false);
+  assert.equal(retryB.isCurrent(), true);
+  assert.equal(selectedWorkspaceDetail(selection.selectedId, detailB)?.workspace.name, 'Target B');
+  selection.select('A');
+  assert.equal(retryB.isCurrent(), false);
+  assert.equal(pendingA.isCurrent(), false); // A→B→A must not resurrect first A request
+  assert.equal(selection.begin('A')!.isCurrent(), true);
 
   console.log('1. Checking messy freeform text, chat log, and multi-file folder parsing...');
   const messyFeedback = `
@@ -2580,6 +2619,16 @@ async function main() {
     assert.equal(postExport.status, 200);
     assert.match(postExport.headers.get('content-disposition') || '', /filename\*=UTF-8''/);
     assert.equal(((await postExport.json()) as { count: number }).count, 0);
+    const multilingualName = 'مراجعة カタカナ';
+    const multilingualWs = await (await call('workspaces', { name: multilingualName })).json() as { id: string, name: string };
+    assert.equal(multilingualWs.name, multilingualName);
+    const localizedExport = await call(`workspaces/${multilingualWs.id}/export`, { format: 'csv', locale: 'zh-TW' });
+    assert.equal(localizedExport.status, 200);
+    const header = localizedExport.headers.get('content-disposition') || '';
+    assert.ok(header.includes('filename="rubric-desk.csv"'));
+    assert.equal(decodeURIComponent(header.split("filename*=UTF-8''")[1]), multilingualName + '.csv');
+    assert.ok((await localizedExport.text()).includes('條目ID,標題,來源路徑,狀態,正文內容'));
+
 
     // Settings numeric sanitization prevents 0/NaN from corrupting persisted quotas
     const beforeSettings = await (await call('settings')).json() as { rpm: number; rpd: number; concurrency: number; lowConfidenceThreshold: number };
@@ -2858,6 +2907,36 @@ async function main() {
         headers: { Origin: `http://127.0.0.1:${scPort}` },
       });
       assert.equal(localOrigin.status, 200);
+      const localeRoute = `${scBase}/preferences/locale`;
+      assert.deepEqual(await (await fetch(localeRoute)).json(), { locale: null });
+      const localeWrite = (locale: string) => fetch(localeRoute, { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ locale }) });
+      assert.equal((await localeWrite('ar')).status, 200);
+      assert.equal((await localeWrite('unknown')).status, 400);
+      assert.deepEqual(await (await fetch(localeRoute)).json(), { locale: 'ar' });
+      const reopened = new WorkbenchDB(scDbPath);
+      await reopened.init();
+      assert.equal(reopened.getLocalePreference(), 'ar');
+      assert.equal((await localeWrite('system')).status, 200);
+      assert.deepEqual(await (await fetch(localeRoute)).json(), { locale: 'system' });
+
+      // Other loopback tabs are still distinct origins, even with same-site metadata.
+      const otherPort = scPort === 65535 ? 65534 : scPort + 1;
+      const otherOrigin = `http://127.0.0.1:${otherPort}`;
+      for (const headers of [{ Origin: otherOrigin }, { 'Sec-Fetch-Site': 'same-site' },
+        { Origin: otherOrigin, 'Sec-Fetch-Site': 'same-site' }]) {
+        const denied = await fetch(`${scBase}/workspaces`, { headers });
+        assert.equal(denied.status, 403);
+        assert.equal(denied.headers.get('access-control-allow-origin'), null);
+      }
+      const deniedWrite = await fetch(`${scBase}/workspaces`, {
+        method: 'POST', headers: { Origin: otherOrigin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'foreign tab must not create' }),
+      });
+      assert.equal(deniedWrite.status, 403);
+      assert.ok(!scDb.listWorkspaces().some(w => w.name === 'foreign tab must not create'));
+      assert.equal((await fetch(`${scBase}/health`)).status, 200);
+
 
       // 2) Quote-only local path rejected instead of scanning cwd
       assert.throws(() => scanLocalPath('""'), /有效/);

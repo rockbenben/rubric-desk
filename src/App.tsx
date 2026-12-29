@@ -1,4 +1,7 @@
+import * as i18n from './i18n';
 import { confirmAction } from './confirmAction';
+import { createLatestFileRead } from '../shared/latestFileRead';
+import { createWorkspaceSelection, selectedWorkspaceDetail } from '../shared/workspaceSelection';
 import { Layers, LayoutGrid, Settings, History, Upload, Zap } from 'lucide-react';
 import { Daily, type Page } from './components/Daily';
 import { presets } from '../shared/quick';
@@ -37,22 +40,42 @@ const STEPS: Array<{ id: StepId; num: number; label: string }> = [
 ];
 
 export default function App() {
+  i18n.useLocale();
   const [page, setPage] = useState<Page>('quick');
   const [step, setStep] = useState<StepId>('import');
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [activeId, setActiveId] = useState<string>('');
-  const [detail, setDetail] = useState<WorkspaceDetailResponse | null>(null);
+  const workspaceSelection = useRef(createWorkspaceSelection());
+  const selectWorkspace = useCallback((id: string) => {
+    workspaceSelection.current.select(id);
+    setActiveId(id);
+  }, []);
+  const [loadedDetail, setDetail] = useState<WorkspaceDetailResponse | null>(null);
+  const detail = selectedWorkspaceDetail(activeId, loadedDetail);
+  const [workspaceError, setWorkspaceError] = useState<i18n.UiMessage>('');
   const [recommendations, setRecommendations] = useState<RecommendedAction[]>([]);
   const [schemes, setSchemes] = useState<ProcessingScheme[]>([]);
   const [settings, setSettings] = useState<AppSettingsView | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [repositoryError, setRepositoryError] = useState(false);
+  const openRepository = async (event: React.MouseEvent<HTMLAnchorElement>) => {
+    const tauri = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (cmd: string) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    if (!tauri?.invoke) return; // Browser: use the ordinary new-tab link.
+    event.preventDefault();
+    setRepositoryError(false);
+    try {
+      await tauri.invoke('open_repository');
+    } catch {
+      setRepositoryError(true);
+    }
+  };
   const [windowDragging, setWindowDragging] = useState(false);
   const [pendingQuickDrop, setPendingQuickDrop] = useState<PendingQuickDrop | null>(null);
   const [pendingBatchDrop, setPendingBatchDrop] = useState<PendingBatchDrop | null>(null);
   const pageRef = useRef<Page>(page);
   const dragDepthRef = useRef(0);
-  const dropSeqRef = useRef(0);
-  const workspaceReqRef = useRef(0);
+  const dropRead = useRef(createLatestFileRead());
+  useEffect(() => () => dropRead.current.invalidate(), []);
 
   useEffect(() => {
     pageRef.current = page;
@@ -78,7 +101,7 @@ export default function App() {
     const captured = captureDataTransfer(event.dataTransfer);
     if (captured.entries.length === 0 && captured.files.length === 0) return;
 
-    const id = ++dropSeqRef.current;
+    const { id, isCurrent } = dropRead.current.begin();
     if (pageRef.current === 'batch') {
       setStep('import');
       setPendingBatchDrop({ id, captured, autoSwitched: false });
@@ -99,15 +122,17 @@ export default function App() {
           (captured.entries[0] as FileSystemFileEntry).file(resolve, reject),
         );
       } catch {
+        if (!isCurrent()) return;
         setPage('quick');
         setPendingQuickDrop({
           id,
-          error: '无法读取该文件（可能被占用或缺少读取权限）。',
+          error: i18n.source("无法读取该文件（可能被占用或缺少读取权限）。"),
         });
         return;
       }
     }
 
+    if (!isCurrent()) return;
     if (!singleFile) {
       setPage('batch');
       setStep('import');
@@ -116,6 +141,7 @@ export default function App() {
     }
 
     const route = await resolveSingleDropRoute(singleFile);
+    if (!isCurrent()) return;
     if (route.target === 'quick') {
       setPage('quick');
       setPendingQuickDrop({ id, file: singleFile });
@@ -186,91 +212,99 @@ export default function App() {
   }, [handleFileDrop]);
 
   const loadWorkspaceDetail = useCallback(async (wsId: string) => {
-    const reqId = ++workspaceReqRef.current;
-    const [d, rec, sch, wsList] = await Promise.all([
-      api.getWorkspace(wsId),
-      api.getRecommendations(wsId),
-      api.listSchemes(),
-      api.listWorkspaces(),
-    ]);
-    if (reqId !== workspaceReqRef.current) return;
-    setDetail(d);
-    setRecommendations(rec.recommendations);
-    setSchemes(sch.schemes);
-    setWorkspaces(wsList.workspaces);
+    const request = workspaceSelection.current.begin(wsId);
+    if (!request) return;
+    setWorkspaceError('');
+    try {
+      const [d, rec, sch, wsList] = await Promise.all([
+        api.getWorkspace(wsId),
+        api.getRecommendations(wsId),
+        api.listSchemes(),
+        api.listWorkspaces(),
+      ]);
+      if (!request.isCurrent()) return;
+      setDetail(d);
+      setRecommendations(rec.recommendations);
+      setSchemes(sch.schemes);
+      setWorkspaces(wsList.workspaces);
+    } catch (e) {
+      if (request.isCurrent()) {
+        setWorkspaceError(i18n.errorMessage(e));
+      }
+    }
   }, []);
 
   const refreshBatch = useCallback(() => loadWorkspaceDetail(activeId), [activeId, loadWorkspaceDetail]);
   const reloadTemplates = async () => setSchemes((await api.listSchemes()).schemes);
 
-  const [startupError, setStartupError] = useState('');
+  const [startupError, setStartupError] = useState<i18n.UiMessage>('');
   useEffect(() => {
     Promise.all([api.getSettings(), api.listSchemes()]).then(([s, list]) => {
       setSettings(s);
       setSchemes(list.schemes);
-    }).catch(e => setStartupError(String(e)));
+    }).catch(e => setStartupError(i18n.errorMessage(e)));
   }, []);
 
   const refreshAll = useCallback(async () => {
     const { workspaces: list } = await api.listWorkspaces();
     setWorkspaces(list);
-    const targetId = activeId && list.some((w) => w.id === activeId) ? activeId : list[0]?.id || '';
+    const targetId = list.some((w) => w.id === workspaceSelection.current.selectedId) ? workspaceSelection.current.selectedId : list[0]?.id || '';
     if (targetId) {
-      setActiveId(targetId);
+      selectWorkspace(targetId);
       await loadWorkspaceDetail(targetId);
     }
-  }, [activeId, loadWorkspaceDetail]);
+  }, [selectWorkspace, loadWorkspaceDetail]);
 
   useEffect(() => {
-    if (page === 'batch' && !detail) void refreshAll().catch(e => setStartupError(String(e)));
-  }, [page, detail, refreshAll]);
+    if (page === 'batch' && !workspaceSelection.current.selectedId) void refreshAll().catch(e => setStartupError(i18n.errorMessage(e)));
+  }, [page, refreshAll]);
 
   const handleCreateWorkspace = async () => {
-    const name = window.prompt('请输入新工作区名称：', `材料处理 ${workspaces.length + 1}`);
+    const name = window.prompt(i18n.t("请输入新工作区名称："), i18n.t("材料处理 {0}", workspaces.length + 1));
     if (!name?.trim()) return;
     setStartupError('');
     try {
       const created = await api.createWorkspace(name.trim());
-      setWorkspaces([created, ...workspaces]);
-      setActiveId(created.id);
+      setWorkspaces(list => [created, ...list]);
+      selectWorkspace(created.id);
       await loadWorkspaceDetail(created.id);
       setStep('import');
     } catch (e) {
-      setStartupError(e instanceof Error ? e.message : String(e));
+      setStartupError(i18n.errorMessage(e));
     }
   };
 
   const handleRenameWorkspace = async () => {
     if (!detail) return;
-    const nextName = window.prompt('修改当前工作区名称：', detail.workspace.name);
+    const nextName = window.prompt(i18n.t("修改当前工作区名称："), detail.workspace.name);
     if (!nextName?.trim() || nextName.trim() === detail.workspace.name) return;
     setStartupError('');
     try {
       await api.renameWorkspace(detail.workspace.id, nextName.trim());
       await loadWorkspaceDetail(detail.workspace.id);
     } catch (e) {
-      setStartupError(e instanceof Error ? e.message : String(e));
+      setStartupError(i18n.errorMessage(e));
     }
   };
 
   const handleDeleteWorkspace = async () => {
     if (!detail) return;
     const ok = await confirmAction(
-      `确定删除工作区「${detail.workspace.name}」吗？\n这会移除该工作区在本地 SQLite 中的分析记录与快照，不会影响您磁盘上的原始文件。独立测试集中的副本会保留。`,
+      i18n.t("确定删除工作区「{0}」吗？\n这会移除该工作区在本地 SQLite 中的分析记录与快照，不会影响您磁盘上的原始文件。独立测试集中的副本会保留。", detail.workspace.name),
     );
     if (!ok) return;
     setStartupError('');
     try {
       const res = await api.deleteWorkspace(detail.workspace.id);
       setWorkspaces(res.workspaces);
-      const nextId = res.workspaces[0]?.id || '';
+      const nextId = res.workspaces.some(w => w.id === workspaceSelection.current.selectedId) ? workspaceSelection.current.selectedId : res.workspaces[0]?.id || '';
       if (nextId) {
-        setActiveId(nextId);
+        selectWorkspace(nextId);
         await loadWorkspaceDetail(nextId);
         setStep('import');
       }
     } catch (e) {
-      setStartupError(e instanceof Error ? e.message : String(e));
+      setStartupError(i18n.errorMessage(e));
     }
   };
 
@@ -287,26 +321,43 @@ export default function App() {
             <path d="M19.8 18.7 22 20.9 26.3 16.3" stroke="currentColor" fill="none" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"/>
           </svg>RubricDesk
         </div>
-        <nav aria-label="主导航">
-          {([['quick', '快速判断', Zap], ['library', '模板库', LayoutGrid], ['batch', '批量处理', Layers],
-            ['history', '判断历史', History]] as const).map(([key, label, Icon]) =>
+        <nav aria-label={i18n.t("主导航")}>
+          {([['quick', i18n.t("快速判断"), Zap], ['library', i18n.t("模板库"), LayoutGrid], ['batch', i18n.t("批量处理"), Layers],
+            ['history', i18n.t("判断历史"), History]] as const).map(([key, label, Icon]) =>
             <button key={key} aria-current={page === key ? 'page' : undefined} onClick={() => setPage(key)}>
               <Icon size={17}/>{label}
             </button>)}
         </nav>
-        <button className="engine" onClick={() => setShowSettings(true)} aria-label="引擎设置">
+        <div className="desktop-actions">
+        <select className="language-select select" value={i18n.getPreference()} aria-label={i18n.t("界面语言")}
+          onChange={e => i18n.setPreference(e.target.value as i18n.LocalePreference)}>
+          {i18n.languages.map(({ value, label }) => <option key={value} value={value} lang={value === 'system' ? undefined : value}>
+            {value === "system" ? i18n.t("跟随系统") : label}
+          </option>)}
+        </select>
+        <button className="engine" onClick={() => setShowSettings(true)} aria-label={i18n.t("引擎设置")}>
           <span>
             {settings?.adapterMode === 'gemini'
               ? settings.model
               : settings?.adapterMode === 'local'
-                ? `本地模型 · ${settings.localDecisionModel || 'local'}`
-                : '本地模拟'}
+                ? i18n.t("本地模型 · {0}", settings.localDecisionModel || 'local')
+                : i18n.t("本地模拟")}
           </span>
           <Settings size={18}/>
         </button>
+        <a className="repository-link" href="https://github.com/rockbenben/rubric-desk"
+          target="_blank" rel="noopener noreferrer" onClick={openRepository}
+          aria-label={i18n.t("在 GitHub 查看源码")} title={i18n.t("在 GitHub 查看源码")}>
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.65 7.65 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+        </a>
+        </div>
       </header>
-      {startupError && <p role="alert" className="card">本地服务加载失败，请刷新重试。{startupError}</p>}
+      {repositoryError && <p className="card" role="alert">{i18n.t("无法在浏览器中打开项目主页。")}</p>}
+      {startupError && <p role="alert" className="card">{i18n.inline("本地服务加载失败，请刷新重试。", 0, 2)}{i18n.known(startupError)}</p>}
       {settings && <Daily page={page} navigate={setPage} schemes={schemes} reload={reloadTemplates} settings={settings}
+        attachmentRead={dropRead.current}
         pendingDrop={pendingQuickDrop}
         onConsumeDrop={handleConsumeQuickDrop}
         onDropNative={handleFileDrop}
@@ -317,31 +368,32 @@ export default function App() {
             className="select"
             style={{ width: 'auto', minWidth: 180 }}
             value={activeId}
+            aria-label={i18n.t("工作区")}
             onChange={async (e) => {
               setStartupError('');
               const nextId = e.target.value;
-              setActiveId(nextId);
+              selectWorkspace(nextId);
               try {
                 await loadWorkspaceDetail(nextId);
               } catch (err) {
-                setStartupError(err instanceof Error ? err.message : String(err));
+                setStartupError(i18n.errorMessage(err));
               }
             }}
           >
             {workspaces.map((w) => (
               <option key={w.id} value={w.id}>
-                {w.name}（{w.itemCount} 条）
+                {w.name}{i18n.t("（")}{w.itemCount}{i18n.inline("条）", 1, 0)}
               </option>
             ))}
           </select>
           <button className="btn btn-sm" onClick={handleCreateWorkspace}>
-            + 新建
+            {i18n.t("+ 新建")}
           </button>
           <button className="btn btn-sm" disabled={!detail} onClick={handleRenameWorkspace}>
-            重命名
+            {i18n.t("重命名")}
           </button>
           <button className="btn btn-sm" disabled={!detail} onClick={handleDeleteWorkspace}>
-            删除
+            {i18n.t("删除")}
           </button>
         </div>
 
@@ -353,14 +405,15 @@ export default function App() {
             onClick={() => setStep(s.id)}
           >
             <span className="step-num">{s.num}</span>
-            {s.label}
+            {i18n.known(s.label)}
           </button>
         ))}
       </nav>
 
       <main className="main-container">
+        {workspaceError && <div className="card" role="alert">{i18n.known(workspaceError)} <button className="btn btn-sm" onClick={() => void loadWorkspaceDetail(activeId)}>{i18n.t("重试")}</button></div>}
         {!detail ? (
-          <div className="card">正在加载本地工作台...</div>
+          !workspaceError && <div className="card">{i18n.t("正在加载本地工作台...")}</div>
         ) : (
           <>
             {step === 'import' && (
@@ -373,7 +426,7 @@ export default function App() {
                 onConsumeDrop={handleConsumeBatchDrop}
                 onDropNative={handleFileDrop}
                 onIngested={() => loadWorkspaceDetail(detail.workspace.id)}
-                onNext={() => setStep('rules')}
+                onNext={() => workspaceSelection.current.selectedId === detail.workspace.id && setStep('rules')}
               />
             )}
 
@@ -386,7 +439,7 @@ export default function App() {
                 schemes={[...schemes, ...presets]}
                 selectedFields={detail.workspace.cloudConfig.selectedFields}
                 onChanged={() => loadWorkspaceDetail(detail.workspace.id)}
-                onNext={() => setStep('trial')}
+                onNext={() => workspaceSelection.current.selectedId === detail.workspace.id && setStep('trial')}
               />
             )}
 
@@ -400,7 +453,7 @@ export default function App() {
                 results={detail.results}
                 lowConfidenceThreshold={settings?.lowConfidenceThreshold ?? 0.75}
                 onUpdated={() => loadWorkspaceDetail(detail.workspace.id)}
-                onNext={() => setStep('batch')}
+                onNext={() => workspaceSelection.current.selectedId === detail.workspace.id && setStep('batch')}
               />
             )}
 
@@ -409,11 +462,11 @@ export default function App() {
                 key={detail.workspace.id}
                 workspaceId={detail.workspace.id}
                 cloudConfig={detail.workspace.cloudConfig}
-                onConfigure={() => setStep('trial')}
+                onConfigure={() => workspaceSelection.current.selectedId === detail.workspace.id && setStep('trial')}
                 adapterMode={settings.adapterMode}
                 items={detail.items}
                 onRefresh={refreshBatch}
-                onNext={() => setStep('review')}
+                onNext={() => workspaceSelection.current.selectedId === detail.workspace.id && setStep('review')}
               />
             )}
 
@@ -447,11 +500,11 @@ export default function App() {
         <div className="window-drop-overlay" aria-hidden="true">
           <div className="window-drop-card">
             <Upload size={28} />
-            <strong>{page === 'batch' ? '松开即可导入文件或文件夹' : '松开即可直接拖入文件'}</strong>
+            <strong>{page === 'batch' ? i18n.t("松开即可导入文件或文件夹") : i18n.t("松开即可直接拖入文件")}</strong>
             <span>
               {page === 'batch'
-                ? '支持多文件、文件夹、DOCX / XLSX / ODS / PDF / 字幕 / 文本与图片，将在批量处理中自动整理'
-                : '单张图片或纯文本将直接进入快速判断；字幕文件、多文件、文件夹或 PDF / Office 将自动转入批量处理'}
+                ? i18n.t("支持多文件、文件夹、DOCX / XLSX / ODS / PDF / 字幕 / 文本与图片，将在批量处理中自动整理")
+                : i18n.t("单张图片或纯文本将直接进入快速判断；字幕文件、多文件、文件夹或 PDF / Office 将自动转入批量处理")}
             </span>
           </div>
         </div>

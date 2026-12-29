@@ -1,4 +1,6 @@
-import { exampleLabel } from '../../shared/learning';
+import * as i18n from '../i18n';
+import { d2RuleSummaryMessage, localRuleSummaryMessage } from '../../shared/i18n-core';
+import { GOAL_EXAMPLES, parseCategoryLabels } from '../../shared/goalExamples';
 import React, { useRef, useState } from 'react';
 import type {
   DecisionRule,
@@ -19,12 +21,6 @@ interface Props {
   onNext: () => void;
 }
 
-const GOAL_EXAMPLES = [
-  '帮我挑出需要紧急退款或处理的投诉，按问题类型分类，再给紧急程度打分',
-  '识别这份聊天记录里哪些包含明确待办事项，并评估重要程度',
-  '检查这批文档里哪些属于正式核心材料，再按用途分类',
-];
-
 export const StepRules: React.FC<Props> = ({
   workspaceId,
   rules,
@@ -41,8 +37,11 @@ export const StepRules: React.FC<Props> = ({
   const [trueDesc, setTrueDesc] = useState('');
   const [falseDesc, setFalseDesc] = useState('');
   const [noulThreshold, setNoulThreshold] = useState(0.55);
-  const [choiceLines, setChoiceLines] = useState('urgent: 紧急投诉或故障\nnormal: 常规咨询\nsuggestion: 体验建议');
-  const [scoreLines, setScoreLines] = useState('0 - 无关\n1 - 轻度相关\n2 - 较相关\n3 - 高度相关');
+  // Keep untouched defaults in the current locale, but never overwrite a draft.
+  const [choiceDraft, setChoiceLines] = useState<string | null>(null);
+  const [scoreDraft, setScoreLines] = useState<string | null>(null);
+  const choiceLines = choiceDraft ?? i18n.t("urgent: 紧急投诉或故障\nnormal: 常规咨询\nsuggestion: 体验建议");
+  const scoreLines = scoreDraft ?? i18n.t("0 - 无关\n1 - 轻度相关\n2 - 较相关\n3 - 高度相关");
   const [examples, setExamples] = useState<RuleExample[]>([]);
   const [exPolarity, setExPolarity] = useState<'positive' | 'negative'>('positive');
   const [exText, setExText] = useState('');
@@ -55,8 +54,8 @@ export const StepRules: React.FC<Props> = ({
 
   const [schemeName, setSchemeName] = useState('');
   const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState('');
-  const [errMsg, setErrMsg] = useState('');
+  const [msg, setMsg] = useState<i18n.UiMessage>('');
+  const [errMsg, setErrMsg] = useState<i18n.UiMessage>('');
   const [pendingCategoryRuleId, setPendingCategoryRuleId] = useState<string | null>(null);
   const [customCategoryInput, setCustomCategoryInput] = useState('');
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -71,7 +70,10 @@ export const StepRules: React.FC<Props> = ({
       const res = await api.synthesizeRules(workspaceId, goalText.trim(), true);
       await onChanged();
       setGoalText('');
-      setMsg(res.summary);
+      const types = res.rules.map(rule => rule.questionType);
+      setMsg(res.localSummary ? localRuleSummaryMessage(types, res.localSummary)
+        : res.engineUsed === 'd2_meta' ? d2RuleSummaryMessage(types, res.domainScene ?? 'general', res.externalFailure)
+          : i18n.parts(res.summary));
       if (res.needsCustomCategories) {
         const choiceRule = res.rules.find((r) => r.questionType === 'choice');
         if (choiceRule) {
@@ -80,7 +82,7 @@ export const StepRules: React.FC<Props> = ({
         }
       }
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : String(err));
+      setErrMsg(i18n.errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -88,16 +90,9 @@ export const StepRules: React.FC<Props> = ({
 
   const handleApplyCustomCategories = async () => {
     if (!pendingCategoryRuleId || !customCategoryInput.trim()) return;
-    const labels = Array.from(
-      new Set(
-        customCategoryInput
-          .split(/[、,，/\n]/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-      ),
-    );
+    const labels = parseCategoryLabels(customCategoryInput);
     if (labels.length < 2) {
-      setErrMsg('请至少输入 2 个分类名称（用顿号或逗号分隔）。');
+      setErrMsg(i18n.message("请至少输入 2 个分类名称（用顿号或逗号分隔）。"));
       return;
     }
     setBusy(true);
@@ -105,15 +100,15 @@ export const StepRules: React.FC<Props> = ({
     try {
       const choiceCriteria: Record<string, string> = {};
       labels.forEach((l) => {
-        choiceCriteria[l] = `${l}相关内容`;
+        choiceCriteria[l] = i18n.t("{0}相关内容", l);
       });
       await api.updateRule(pendingCategoryRuleId, { choiceCriteria });
       await onChanged();
       setPendingCategoryRuleId(null);
       setCustomCategoryInput('');
-      setMsg(`已更新分类选项为：${labels.join(' / ')}`);
+      setMsg(i18n.message("已更新分类选项为：{0}", labels.join(' / ')));
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : String(err));
+      setErrMsg(i18n.errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -126,9 +121,9 @@ export const StepRules: React.FC<Props> = ({
     try {
       await api.applyScheme(workspaceId, { ...rec.scheme, replaceExisting: rules.length === 0 });
       await onChanged();
-      setMsg(`已应用推荐方案「${rec.scheme.name}」`);
+      setMsg(i18n.message("已应用推荐方案「{0}」", rec.scheme.name));
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : String(err));
+      setErrMsg(i18n.errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -156,7 +151,7 @@ export const StepRules: React.FC<Props> = ({
       };
       if (questionType === 'noul') {
         if (!Number.isFinite(noulThreshold) || noulThreshold < 0 || noulThreshold > 1) {
-          throw new Error('是非判断阈值须为 0 至 1 之间的数字。');
+          throw i18n.error(i18n.message("是非判断阈值须为 0 至 1 之间的数字。"));
         }
         payload.noulThreshold = noulThreshold;
         if (trueDesc.trim() || falseDesc.trim()) {
@@ -174,7 +169,7 @@ export const StepRules: React.FC<Props> = ({
             if (cleanKey) map[cleanKey] = rest.join(':').trim() || cleanKey;
           });
         if (Object.keys(map).length < 2) {
-          throw new Error('分类规则至少需要 2 个不同的有效选项（每行一个）。');
+          throw i18n.error(i18n.message("分类规则至少需要 2 个不同的有效选项（每行一个）。"));
         }
         payload.choiceCriteria = map;
       } else {
@@ -183,7 +178,7 @@ export const StepRules: React.FC<Props> = ({
           .map((l) => l.trim())
           .filter(Boolean);
         if (levels.length < 2) {
-          throw new Error('评分规则至少需要 2 个评分等级（每行一个）。');
+          throw i18n.error(i18n.message("评分规则至少需要 2 个评分等级（每行一个）。"));
         }
         payload.scoreCriteria = levels;
       }
@@ -195,9 +190,9 @@ export const StepRules: React.FC<Props> = ({
       setFalseDesc('');
       setExamples([]);
       await onChanged();
-      setMsg('已添加新判断规则');
+      setMsg(i18n.message("已添加新判断规则"));
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : String(err));
+      setErrMsg(i18n.errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -217,7 +212,7 @@ export const StepRules: React.FC<Props> = ({
     setErrMsg('');
     try {
       if (rule.questionType === 'noul' && (!Number.isFinite(editThreshold) || editThreshold < 0 || editThreshold > 1)) {
-        throw new Error('是非判断阈值须为 0 至 1 之间的数字。');
+        throw i18n.error(i18n.message("是非判断阈值须为 0 至 1 之间的数字。"));
       }
       await api.updateRule(rule.id, {
         name: editName.trim() || rule.name,
@@ -227,9 +222,9 @@ export const StepRules: React.FC<Props> = ({
       });
       setEditingRuleId(null);
       await onChanged();
-      setMsg(`已更新规则「${editName.trim() || rule.name}」（版本号已自动递增，下次增量运行将自动重评此规则）`);
+      setMsg(i18n.message("已更新规则「{0}」（版本号已自动递增，下次增量运行将自动重评此规则）", editName.trim() || rule.name));
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : String(err));
+      setErrMsg(i18n.errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -243,16 +238,16 @@ export const StepRules: React.FC<Props> = ({
     try {
       await api.saveScheme({
         name: schemeName.trim(),
-        description: `包含 ${rules.length} 条判断规则`,
-        category: '我的方案',
+        description: i18n.t("包含 {0} 条判断规则", rules.length),
+        category: i18n.t("我的方案"),
         selectedFields,
         rules: rules.map(({ id: _id, workspaceId: _ws, version: _v, createdAt: _c, updatedAt: _u, ...rest }) => rest),
       });
       setSchemeName('');
       await onChanged();
-      setMsg('当前处理方案已保存，后续可一键复用。');
+      setMsg(i18n.message("当前处理方案已保存，后续可一键复用。"));
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : String(err));
+      setErrMsg(i18n.errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -261,9 +256,9 @@ export const StepRules: React.FC<Props> = ({
   const handleExportSchemeJson = () => {
     if (rules.length === 0) return;
     const payload = {
-      name: schemeName.trim() || '导出的处理方案',
-      description: `包含 ${rules.length} 条判断规则`,
-      category: '导出方案',
+      name: schemeName.trim() || i18n.t("导出的处理方案"),
+      description: i18n.t("包含 {0} 条判断规则", rules.length),
+      category: i18n.t("导出方案"),
       selectedFields,
       rules: rules.map(({ id: _id, workspaceId: _ws, version: _v, createdAt: _c, updatedAt: _u, ...rest }) => rest),
     };
@@ -274,7 +269,7 @@ export const StepRules: React.FC<Props> = ({
     a.download = `rubric-desk-scheme-${Date.now()}.json`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setMsg('已导出方案 JSON 文件，可在其他工作区导入复用。');
+    setMsg(i18n.message("已导出方案 JSON 文件，可在其他工作区导入复用。"));
   };
 
   const handleImportSchemeJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -285,25 +280,25 @@ export const StepRules: React.FC<Props> = ({
     setErrMsg('');
     try {
       if (file.size > 5 * 1024 * 1024) {
-        throw new Error('方案 JSON 文件不能超过 5 MB');
+        throw i18n.error(i18n.message("方案 JSON 文件不能超过 5 MB"));
       }
       const text = await file.text();
       const parsed = JSON.parse(text) as Partial<Omit<ProcessingScheme, 'id' | 'createdAt' | 'updatedAt'>> | null;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.rules) || parsed.rules.length === 0) {
-        throw new Error('JSON 文件中未找到有效的 rules 数组');
+        throw i18n.error(i18n.message("JSON 文件中未找到有效的 rules 数组"));
       }
       await api.applyScheme(workspaceId, {
         name: parsed.name || file.name,
         description: parsed.description || '',
-        category: parsed.category || '导入方案',
+        category: parsed.category || i18n.t("导入方案"),
         selectedFields: parsed.selectedFields || [],
         rules: parsed.rules,
         replaceExisting: false,
       });
       await onChanged();
-      setMsg(`已从 ${file.name} 导入 ${parsed.rules.length} 条规则`);
+      setMsg(i18n.message("已从 {0} 导入 {1} 条规则", file.name, parsed.rules.length));
     } catch (err) {
-      setErrMsg(`导入方案失败：${err instanceof Error ? err.message : String(err)}`);
+      setErrMsg(i18n.message("导入方案失败：{0}", i18n.errorMessage(err)));
     } finally {
       setBusy(false);
       e.target.value = '';
@@ -315,9 +310,9 @@ export const StepRules: React.FC<Props> = ({
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">一句话告诉我你想怎么处理这批材料</h2>
+            <h2 className="card-title">{i18n.t("一句话告诉我你想怎么处理这批材料")}</h2>
             <p className="card-sub">
-              不知道怎么拆分「是非 / 分类 / 评分」也没关系，直接说大白话，系统会自动拆解成 Gemini Decision 2 可执行的规则。
+              {i18n.t("不知道怎么拆分「是非 / 分类 / 评分」也没关系，直接说大白话，系统会自动拆解成 Gemini Decision 2 可执行的规则。")}
             </p>
           </div>
         </div>
@@ -326,7 +321,7 @@ export const StepRules: React.FC<Props> = ({
             className="input"
             style={{ flex: 1 }}
             disabled={busy}
-            placeholder="例如：帮我筛出需要紧急处理的投诉，按问题类型分类，再给紧急程度打分"
+            placeholder={i18n.t("例如：帮我筛出需要紧急处理的投诉，按问题类型分类，再给紧急程度打分")}
             value={goalText}
             onChange={(e) => setGoalText(e.target.value)}
             onKeyDown={(e) => {
@@ -338,34 +333,34 @@ export const StepRules: React.FC<Props> = ({
             disabled={busy || !goalText.trim()}
             onClick={handleSynthesizeGoal}
           >
-            {busy ? '生成中...' : '自动生成规则'}
+            {busy ? i18n.t("生成中...") : i18n.t("自动生成规则")}
           </button>
         </div>
         <div className="pill-list">
-          {GOAL_EXAMPLES.map((ex) => (
-            <button key={ex} className="btn btn-sm" onClick={() => setGoalText(ex)}>
-              试试：{ex.slice(0, 22)}...
+          {GOAL_EXAMPLES.map(({ key: ex }) => (
+            <button key={ex} className="btn btn-sm" title={i18n.known(ex)} onClick={() => setGoalText(i18n.known(ex))}>
+              {i18n.inline("试试：", 0, 2)}{i18n.known(ex).slice(0, i18n.getLocale() === "en" ? 52 : 22)}…
             </button>
           ))}
         </div>
         {pendingCategoryRuleId && (
           <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: 'var(--warn-soft)', border: '1px solid var(--border)' }}>
             <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
-              检测到分类任务使用了默认类别，你可以直接改成自己的业务标签（用顿号或逗号分隔）：
+              {i18n.t("检测到分类任务使用了默认类别，你可以直接改成自己的业务标签（用顿号或逗号分隔）：")}
             </div>
             <div className="row">
               <input
                 className="input"
                 style={{ flex: 1 }}
-                placeholder="例如：售后退款、物流异常、功能建议、表扬好评、其他"
+                placeholder={i18n.t("例如：售后退款、物流异常、功能建议、表扬好评、其他")}
                 value={customCategoryInput}
                 onChange={(e) => setCustomCategoryInput(e.target.value)}
               />
               <button className="btn btn-primary btn-sm" disabled={busy} onClick={handleApplyCustomCategories}>
-                一键替换分类选项
+                {i18n.t("一键替换分类选项")}
               </button>
               <button className="btn btn-sm" onClick={() => setPendingCategoryRuleId(null)}>
-                先用默认
+                {i18n.t("先用默认")}
               </button>
             </div>
           </div>
@@ -376,24 +371,24 @@ export const StepRules: React.FC<Props> = ({
         <div className="card">
           <div className="card-header">
             <div>
-              <h3 className="card-title">或者直接选用推荐操作</h3>
-              <p className="card-sub">根据你导入的材料特征自动推荐，点击即可一键生成可编辑的判断规则。</p>
+              <h3 className="card-title">{i18n.t("或者直接选用推荐操作")}</h3>
+              <p className="card-sub">{i18n.t("根据你导入的材料特征自动推荐，点击即可一键生成可编辑的判断规则。")}</p>
             </div>
           </div>
           <div className="grid-2">
             {recommendations.map((rec) => (
               <div key={rec.id} className="item-card">
                 <div className="space-between">
-                  <strong style={{ fontSize: 14 }}>{rec.title}</strong>
-                  <span className="badge badge-blue">{rec.badge}</span>
+                  <strong style={{ fontSize: 14 }}>{i18n.known(rec.title)}</strong>
+                  <span className="badge badge-blue">{i18n.known(rec.badge)}</span>
                 </div>
                 <p className="muted" style={{ margin: 0 }}>
-                  {rec.reason}
+                  {i18n.known(rec.reason)}
                 </p>
                 <div className="space-between" style={{ marginTop: 4 }}>
-                  <span className="muted">包含 {rec.scheme.rules.length} 条规则</span>
+                  <span className="muted">{i18n.inline("包含", 0, 1)}{rec.scheme.rules.length}{i18n.inline("条规则", 1, 0)}</span>
                   <button className="btn btn-soft btn-sm" disabled={busy} onClick={() => handleApplyRecommendation(rec)}>
-                    一键套用此方案
+                    {i18n.t("一键套用此方案")}
                   </button>
                 </div>
               </div>
@@ -405,39 +400,39 @@ export const StepRules: React.FC<Props> = ({
       <div className="grid-2">
         <div className="card">
           <h3 className="card-title" style={{ marginBottom: 12 }}>
-            自定义自然语言 + 正反例规则
+            {i18n.t("自定义自然语言 + 正反例规则")}
           </h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div className="grid-2">
               <div>
-                <label className="field-label">规则名称</label>
+                <label className="field-label">{i18n.t("规则名称")}</label>
                 <input
                   className="input"
-                  placeholder="例如：是否需要紧急介入"
+                  placeholder={i18n.t("例如：是否需要紧急介入")}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                 />
               </div>
               <div>
-                <label className="field-label">判断类型（Gemini Decision 2）</label>
+                <label className="field-label">{i18n.t("判断类型（Gemini Decision 2）")}</label>
                 <select
                   className="select"
                   value={questionType}
                   onChange={(e) => setQuestionType(e.target.value as QuestionType)}
                 >
-                  <option value="noul">是非判断 (noul)</option>
-                  <option value="choice">单选分类 (choice)</option>
-                  <option value="score">量表评分 (score)</option>
+                  <option value="noul">{i18n.t("是非判断 (noul)")}</option>
+                  <option value="choice">{i18n.t("单选分类 (choice)")}</option>
+                  <option value="score">{i18n.t("量表评分 (score)")}</option>
                 </select>
               </div>
             </div>
 
             <div>
-              <label className="field-label">自然语言要求</label>
-              <textarea
+              <label className="field-label">{i18n.t("自然语言要求")}</label>
+              <textarea dir="auto"
                 className="textarea"
                 style={{ minHeight: 72 }}
-                placeholder="直接用平时说话的方式描述你的判断标准..."
+                placeholder={i18n.t("直接用平时说话的方式描述你的判断标准...")}
                 value={instructions}
                 onChange={(e) => setInstructions(e.target.value)}
               />
@@ -446,25 +441,25 @@ export const StepRules: React.FC<Props> = ({
             {questionType === 'noul' && (
               <div className="grid-2">
                 <div>
-                  <label className="field-label">「是」的界定（可选）</label>
+                  <label className="field-label">{i18n.t("「是」的界定（可选）")}</label>
                   <input
                     className="input"
-                    placeholder="什么情况算符合？"
+                    placeholder={i18n.t("什么情况算符合？")}
                     value={trueDesc}
                     onChange={(e) => setTrueDesc(e.target.value)}
                   />
                 </div>
                 <div>
-                  <label className="field-label">「否」的界定（可选）</label>
+                  <label className="field-label">{i18n.t("「否」的界定（可选）")}</label>
                   <input
                     className="input"
-                    placeholder="什么情况不算？"
+                    placeholder={i18n.t("什么情况不算？")}
                     value={falseDesc}
                     onChange={(e) => setFalseDesc(e.target.value)}
                   />
                 </div>
                 <div>
-                  <label className="field-label">判定阈值（0.1 - 0.95）</label>
+                  <label className="field-label">{i18n.t("判定阈值（0.1 - 0.95）")}</label>
                   <input
                     className="input"
                     type="number"
@@ -480,8 +475,8 @@ export const StepRules: React.FC<Props> = ({
 
             {questionType === 'choice' && (
               <div>
-                <label className="field-label">分类选项（每行一个，格式：选项ID: 说明）</label>
-                <textarea
+                <label className="field-label">{i18n.t("分类选项（每行一个，格式：选项ID: 说明）")}</label>
+                <textarea dir="auto"
                   className="textarea"
                   style={{ minHeight: 84 }}
                   value={choiceLines}
@@ -492,8 +487,8 @@ export const StepRules: React.FC<Props> = ({
 
             {questionType === 'score' && (
               <div>
-                <label className="field-label">评分档位（从低到高，每行一档，自动从 0 开始计分）</label>
-                <textarea
+                <label className="field-label">{i18n.t("评分档位（从低到高，每行一档，自动从 0 开始计分）")}</label>
+                <textarea dir="auto"
                   className="textarea"
                   style={{ minHeight: 84 }}
                   value={scoreLines}
@@ -503,7 +498,7 @@ export const StepRules: React.FC<Props> = ({
             )}
 
             <div style={{ borderTop: '1px solid var(--border)', paddingTop: 10 }}>
-              <label className="field-label">正反例示范（可选，显著提高准确度）</label>
+              <label className="field-label">{i18n.t("正反例示范（可选，显著提高准确度）")}</label>
               <div className="row" style={{ marginBottom: 8 }}>
                 <select
                   className="select"
@@ -511,18 +506,18 @@ export const StepRules: React.FC<Props> = ({
                   value={exPolarity}
                   onChange={(e) => setExPolarity(e.target.value as 'positive' | 'negative')}
                 >
-                  <option value="positive">正例（算）</option>
-                  <option value="negative">反例（不算）</option>
+                  <option value="positive">{i18n.t("正例（算）")}</option>
+                  <option value="negative">{i18n.t("反例（不算）")}</option>
                 </select>
                 <input
                   className="input"
                   style={{ flex: 1 }}
-                  placeholder="输入一条具体例子..."
+                  placeholder={i18n.t("输入一条具体例子...")}
                   value={exText}
                   onChange={(e) => setExText(e.target.value)}
                 />
                 <button className="btn btn-sm" onClick={handleAddExample}>
-                  添加例子
+                  {i18n.t("添加例子")}
                 </button>
               </div>
               {examples.length > 0 && (
@@ -535,7 +530,7 @@ export const StepRules: React.FC<Props> = ({
                     >
                       <span>
                         <strong style={{ color: ex.polarity === 'positive' ? 'var(--success)' : 'var(--danger)' }}>
-                          [{ex.polarity === 'positive' ? '正例' : '反例'}]
+                          [{ex.polarity === 'positive' ? i18n.t("正例") : i18n.t("反例")}]
                         </strong>{' '}
                         {ex.text}
                       </span>
@@ -543,7 +538,7 @@ export const StepRules: React.FC<Props> = ({
                         className="btn btn-sm"
                         onClick={() => setExamples(examples.filter((x) => x.id !== ex.id))}
                       >
-                        移除
+                        {i18n.t("移除")}
                       </button>
                     </div>
                   ))}
@@ -556,7 +551,7 @@ export const StepRules: React.FC<Props> = ({
               disabled={busy || !name.trim() || !instructions.trim()}
               onClick={handleCreateRule}
             >
-              添加规则到当前工作区
+              {i18n.t("添加规则到当前工作区")}
             </button>
           </div>
         </div>
@@ -564,13 +559,13 @@ export const StepRules: React.FC<Props> = ({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="card">
             <div className="space-between" style={{ marginBottom: 10 }}>
-              <h3 className="card-title">已配置的规则（{rules.length}）</h3>
+              <h3 className="card-title">{i18n.inline("已配置的规则（", 0, 2)}{rules.length}{i18n.t("）")}</h3>
               <button className="btn btn-primary btn-sm" disabled={rules.length === 0} onClick={onNext}>
-                下一步：隐私确认与试运行 →
+                {i18n.t("下一步：隐私确认与试运行 →")}
               </button>
             </div>
             {rules.length === 0 ? (
-              <p className="muted">还没有规则。可以用上方一句话自动生成、一键套用推荐方案，或在左侧新建规则。</p>
+              <p className="muted">{i18n.t("还没有规则。可以用上方一句话自动生成、一键套用推荐方案，或在左侧新建规则。")}</p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {rules.map((r) => {
@@ -579,9 +574,9 @@ export const StepRules: React.FC<Props> = ({
                     <div key={r.id} className="item-card">
                       <div className="space-between">
                         <div className="row">
-                          <strong style={{ fontSize: 14 }}>{r.name}</strong>
+                          <strong style={{ fontSize: 14 }}>{i18n.ruleField(r, "name")}</strong>
                           <span className="badge badge-blue">
-                            {r.questionType === 'noul' ? '是非' : r.questionType === 'choice' ? '分类' : '评分'}
+                            {r.questionType === 'noul' ? i18n.t("是非") : r.questionType === 'choice' ? i18n.t("分类") : i18n.t("评分")}
                           </span>
                           <span className="badge">v{r.version}</span>
                         </div>
@@ -590,7 +585,7 @@ export const StepRules: React.FC<Props> = ({
                             className="btn btn-sm"
                             onClick={() => (isEditing ? setEditingRuleId(null) : startEditRule(r))}
                           >
-                            {isEditing ? '取消' : '编辑'}
+                            {isEditing ? i18n.t("取消") : i18n.t("编辑")}
                           </button>
                           <button
                             className="btn btn-danger btn-sm"
@@ -603,13 +598,13 @@ export const StepRules: React.FC<Props> = ({
                                 await api.deleteRule(r.id);
                                 await onChanged();
                               } catch (err) {
-                                setErrMsg(err instanceof Error ? err.message : String(err));
+                                setErrMsg(i18n.errorMessage(err));
                               } finally {
                                 setBusy(false);
                               }
                             }}
                           >
-                            删除
+                            {i18n.t("删除")}
                           </button>
                         </div>
                       </div>
@@ -617,11 +612,11 @@ export const StepRules: React.FC<Props> = ({
                       {!isEditing ? (
                         <>
                           <p className="muted" style={{ margin: 0 }}>
-                            {r.instructions}
+                            {i18n.ruleField(r, "instructions")}
                           </p>
                           {r.examples.length > 0 && (
                             <span className="muted" style={{ fontSize: 12 }}>
-                              已附带 {r.examples.length} 条正反例示范（可在试运行阶段一键补充）
+                              {i18n.inline("已附带", 0, 1)}{r.examples.length}{i18n.inline("条正反例示范（可在试运行阶段一键补充）", 1, 0)}
                             </span>
                           )}
                         </>
@@ -631,9 +626,9 @@ export const StepRules: React.FC<Props> = ({
                             className="input"
                             value={editName}
                             onChange={(e) => setEditName(e.target.value)}
-                            placeholder="规则名称"
+                            placeholder={i18n.t("规则名称")}
                           />
-                          <textarea
+                          <textarea dir="auto"
                             className="textarea"
                             style={{ minHeight: 64 }}
                             value={editInstructions}
@@ -641,7 +636,7 @@ export const StepRules: React.FC<Props> = ({
                           />
                           {r.questionType === 'noul' && (
                             <div className="row">
-                              <span className="muted">判定阈值：</span>
+                              <span className="muted">{i18n.t("判定阈值：")}</span>
                               <input
                                 className="input"
                                 type="number"
@@ -663,13 +658,13 @@ export const StepRules: React.FC<Props> = ({
                                   style={{ fontSize: 12, background: 'var(--surface-subtle)', padding: '4px 8px', borderRadius: 6 }}
                                 >
                                   <span>
-                                    [{exampleLabel(ex)}] {ex.text} {ex.note}
+                                    [{i18n.exampleLabel(ex)}] {ex.text} {ex.note}
                                   </span>
                                   <button
                                     className="btn btn-sm"
                                     onClick={() => setEditExamples(editExamples.filter((x) => x.id !== ex.id))}
                                   >
-                                    删
+                                    {i18n.t("删")}
                                   </button>
                                 </div>
                               ))}
@@ -680,7 +675,7 @@ export const StepRules: React.FC<Props> = ({
                             disabled={busy}
                             onClick={() => handleSaveEditRule(r)}
                           >
-                            保存修改（自动递增版本）
+                            {i18n.t("保存修改（自动递增版本）")}
                           </button>
                         </div>
                       )}
@@ -693,13 +688,13 @@ export const StepRules: React.FC<Props> = ({
 
           <div className="card">
             <div className="space-between" style={{ marginBottom: 8 }}>
-              <h3 className="card-title">判断模板库</h3>
+              <h3 className="card-title">{i18n.t("判断模板库")}</h3>
               <div className="row">
                 <button className="btn btn-sm" disabled={rules.length === 0} onClick={handleExportSchemeJson}>
-                  导出 JSON
+                  {i18n.t("导出 JSON")}
                 </button>
                 <button className="btn btn-sm" onClick={() => importInputRef.current?.click()}>
-                  导入 JSON
+                  {i18n.t("导入 JSON")}
                 </button>
                 <input
                   ref={importInputRef}
@@ -714,12 +709,12 @@ export const StepRules: React.FC<Props> = ({
               <input
                 className="input"
                 style={{ flex: 1 }}
-                placeholder="给当前规则组合起个方案名，方便下次复用"
+                placeholder={i18n.t("给当前规则组合起个方案名，方便下次复用")}
                 value={schemeName}
                 onChange={(e) => setSchemeName(e.target.value)}
               />
               <button className="btn btn-sm" disabled={!schemeName.trim() || rules.length === 0} onClick={handleSaveScheme}>
-                保存为判断模板
+                {i18n.t("保存为判断模板")}
               </button>
             </div>
             {schemes.length > 0 && (
@@ -731,9 +726,9 @@ export const StepRules: React.FC<Props> = ({
                     style={{ padding: '8px 10px', border: '1px solid var(--border)', borderRadius: 8 }}
                   >
                     <div>
-                      <strong style={{ fontSize: 13 }}>{s.name}</strong>
+                      <strong style={{ fontSize: 13 }}>{i18n.templateName(s)}</strong>
                       <div className="muted" style={{ fontSize: 12 }}>
-                        {s.rules.length} 条规则
+                        {s.rules.length}{i18n.inline("条规则", 1, 0)}
                       </div>
                     </div>
                     <button
@@ -746,15 +741,15 @@ export const StepRules: React.FC<Props> = ({
                         try {
                           await api.applyScheme(workspaceId, { ...s, replaceExisting: false });
                           await onChanged();
-                          setMsg(`已加载方案「${s.name}」`);
+                          setMsg(i18n.message("已加载方案「{0}」", s.name));
                         } catch (err) {
-                          setErrMsg(err instanceof Error ? err.message : String(err));
+                          setErrMsg(i18n.errorMessage(err));
                         } finally {
                           setBusy(false);
                         }
                       }}
                     >
-                      套用
+                      {i18n.t("套用")}
                     </button>
                   </div>
                 ))}
@@ -766,12 +761,12 @@ export const StepRules: React.FC<Props> = ({
 
       {msg && (
         <div style={{ padding: '10px 14px', borderRadius: 8, background: 'var(--success-soft)', color: 'var(--success)', fontSize: 13 }}>
-          {msg}
+          {i18n.known(msg)}
         </div>
       )}
       {errMsg && (
         <div style={{ padding: '10px 14px', borderRadius: 8, background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: 13 }}>
-          {errMsg}
+          {i18n.known(errMsg)}
         </div>
       )}
     </div>

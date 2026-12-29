@@ -1,3 +1,4 @@
+import * as i18n from '../i18n';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
@@ -103,7 +104,7 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
   const [testing, setTesting] = useState(false);
   const [testingRefiner, setTestingRefiner] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [testMsg, setTestMsg] = useState<string>('');
+  const [testMsg, setTestMsg] = useState<i18n.UiMessage>('');
   const [testOk, setTestOk] = useState<boolean | null>(null);
   const [customDecisionModel, setCustomDecisionModel] = useState<boolean>(() => {
     const initialModel =
@@ -307,21 +308,21 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
     switchToProvider(targetOpenAiKey);
   };
 
-  const validateForm = (): string | null => {
+  const validateForm = (): i18n.UiMessage | null => {
     if (!Number.isFinite(form.concurrency) || form.concurrency < 1 || form.concurrency > 6) {
-      return '并发数须在 1 至 6 之间。';
+      return i18n.message("并发数须在 1 至 6 之间。");
     }
     if (
       !Number.isFinite(form.lowConfidenceThreshold) ||
       form.lowConfidenceThreshold < 0.5 ||
       form.lowConfidenceThreshold > 0.99
     ) {
-      return '低置信度复核阈值须在 0.5 至 0.99 之间。';
+      return i18n.message("低置信度复核阈值须在 0.5 至 0.99 之间。");
     }
-    if (!Number.isFinite(form.rpm) || form.rpm < 1) return 'RPM 上限须为不小于 1 的数字。';
-    if (!Number.isFinite(form.tpm) || form.tpm < 1000) return 'TPM 上限须为不小于 1000 的数字。';
-    if (!Number.isFinite(form.rpd) || form.rpd < 1) return '每日 RPD 上限须为不小于 1 的数字。';
-    const checkHttpUrl = (raw: string | undefined, label: string) => {
+    if (!Number.isFinite(form.rpm) || form.rpm < 1) return i18n.message("RPM 上限须为不小于 1 的数字。");
+    if (!Number.isFinite(form.tpm) || form.tpm < 1000) return i18n.message("TPM 上限须为不小于 1000 的数字。");
+    if (!Number.isFinite(form.rpd) || form.rpd < 1) return i18n.message("每日 RPD 上限须为不小于 1 的数字。");
+    const checkHttpUrl = (raw: string | undefined, label: i18n.UiMessage) => {
       const trimmed = (raw || '').trim();
       if (!trimmed) return null;
       try {
@@ -329,15 +330,15 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
         if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error();
         return null;
       } catch {
-        return `${label}格式无效，请填写以 http:// 或 https:// 开头的完整地址。`;
+        return i18n.message("{0}格式无效，请填写以 http:// 或 https:// 开头的完整地址。", label);
       }
     };
     if (form.adapterMode === 'local') {
-      const urlErr = checkHttpUrl(form.localDecisionUrl, '本地判断接口地址');
+      const urlErr = checkHttpUrl(form.localDecisionUrl, i18n.message("本地判断接口地址"));
       if (urlErr) return urlErr;
     }
     if (form.refinerMode === 'openai_compat') {
-      const urlErr = checkHttpUrl(form.refinerUrl, '规则细化接口地址');
+      const urlErr = checkHttpUrl(form.refinerUrl, i18n.message("规则细化接口地址"));
       if (urlErr) return urlErr;
     }
     return null;
@@ -358,7 +359,7 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
       onClose();
     } catch (err) {
       setTestOk(false);
-      setTestMsg(err instanceof Error ? err.message : String(err));
+      setTestMsg(i18n.errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -371,11 +372,11 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
       const res = await api.testSettings(toPayload());
       setTestOk(res.ok);
       setTestMsg(
-        `${res.note}（模型：${res.model}，耗时 ${res.latencyMs}ms，示例是非概率 ${Math.round(res.sampleNoul * 100)}%）`,
+        i18n.message("{0}（模型：{1}，耗时 {2}ms，示例是非概率 {3}%）", i18n.knownMessage(res.note), res.model, res.latencyMs, Math.round(res.sampleNoul * 100)),
       );
     } catch (err) {
       setTestOk(false);
-      setTestMsg(err instanceof Error ? err.message : String(err));
+      setTestMsg(i18n.errorMessage(err));
     } finally {
       setTesting(false);
     }
@@ -387,10 +388,10 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
     try {
       const res = await api.testRefiner(toPayload());
       setTestOk(res.ok);
-      setTestMsg(`${res.note}（耗时 ${res.latencyMs}ms）`);
+      setTestMsg(i18n.message("{0}（耗时 {1}ms）", i18n.knownMessage(res.note), res.latencyMs));
     } catch (err) {
       setTestOk(false);
-      setTestMsg(err instanceof Error ? err.message : String(err));
+      setTestMsg(i18n.errorMessage(err));
     } finally {
       setTestingRefiner(false);
     }
@@ -401,7 +402,7 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
     setTestMsg('');
     try {
       if (file.size > 2 * 1024 * 1024) {
-        throw new Error('配置文件不能超过 2 MB');
+        throw i18n.error(i18n.message("配置文件不能超过 2 MB"));
       }
       const parsedJson = JSON.parse(await file.text());
       const imported = await api.importRefinerSettings(parsedJson);
@@ -416,69 +417,76 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
         url: imported.refinerUrl || '',
         apiKey: imported.refinerApiKey || providerConfigs[targetKey]?.apiKey || '',
         model: imported.refinerModel || '',
-        label: imported.refinerProviderLabel || '自定义配置',
+        label: imported.refinerProviderLabel || i18n.t("自定义配置"),
       });
       setTestOk(true);
       setTestMsg(
-        `已成功导入配置：${imported.refinerProviderLabel}（模型：${imported.refinerModel || '默认'}），点击「保存设置」即可生效。`,
+        i18n.message("已成功导入配置：{0}（模型：{1}），点击「保存设置」即可生效。", imported.refinerProviderLabel, imported.refinerModel || i18n.message("默认")),
       );
     } catch (err) {
       setTestOk(false);
-      setTestMsg(err instanceof Error ? err.message : String(err));
+      setTestMsg(i18n.errorMessage(err));
     }
   };
 
   const activeProviderHasSavedKey = hasConfiguredKey(providerConfigs[activeProviderKey]);
   const apiKeyPlaceholder = activeProviderHasSavedKey
-    ? '已保存当前 Provider 的 Key（保持掩码不修改，清空可移除）'
+    ? i18n.t("已保存当前 Provider 的 Key（保持掩码不修改，清空可移除）")
     : activePreset?.apiKeyOptional
-      ? '本地或自建服务可留空'
+      ? i18n.t("本地或自建服务可留空")
       : form.refinerMode === 'gemini_generate'
-        ? '留空则复用上方 Gemini API Key'
-        : '输入当前 Provider 的 API Key';
+        ? i18n.t("留空则复用上方 Gemini API Key")
+        : i18n.t("输入当前 Provider 的 API Key");
 
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const busy = saving || testing || testingRefiner;
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving && !testing && !testingRefiner) {
-        onClose();
-      }
+    const dialog = dialogRef.current!;
+    const opener = document.activeElement;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      // React may detach the dialog before the passive cleanup. Explicitly
+      // restore the original control after the DOM has settled.
+      if (opener instanceof HTMLElement) queueMicrotask(() => {
+        if (opener.isConnected && !document.querySelector('dialog[open]')) opener.focus();
+      });
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, saving, testing, testingRefiner]);
+  }, []);
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div
-        className="modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="settings-modal-title"
-        style={{ maxHeight: '90vh', overflowY: 'auto' }}
-        onClick={(e) => e.stopPropagation()}
-      >
+    <dialog ref={dialogRef} className="modal settings-dialog"
+      aria-labelledby="settings-modal-title"
+      onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}
+      onClick={event => {
+        if (busy || event.target !== event.currentTarget) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right ||
+            event.clientY < rect.top || event.clientY > rect.bottom) onClose();
+      }}
+    >
         <div className="space-between" style={{ marginBottom: 14 }}>
-          <h2 id="settings-modal-title" style={{ margin: 0, fontSize: 17 }}>模型与配额设置</h2>
-          <button className="btn btn-sm" onClick={onClose}>
-            关闭
+          <h2 id="settings-modal-title" style={{ margin: 0, fontSize: 17 }}>{i18n.t("模型与配额设置")}</h2>
+          <button className="btn btn-sm" onClick={onClose} disabled={busy}>
+            {i18n.t("关闭")}
           </button>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="space-between">
             <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-muted)' }}>
-              一、核心判断引擎
+              {i18n.t("一、核心判断引擎")}
             </div>
             {form.adapterMode === 'gemini' && (
               <div className="settings-links">
                 {geminiPreset?.docs && (
                   <a className="settings-link" href={geminiPreset.docs} target="_blank" rel="noopener noreferrer">
-                    API 文档 ↗
+                    {i18n.t("API 文档 ↗")}
                   </a>
                 )}
                 {geminiPreset?.apiKeyUrl && (
                   <a className="settings-link" href={geminiPreset.apiKeyUrl} target="_blank" rel="noopener noreferrer">
-                    获取 API Key ↗
+                    {i18n.t("获取 API Key ↗")}
                   </a>
                 )}
               </div>
@@ -486,23 +494,23 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
           </div>
 
           <div>
-            <label className="field-label">运行引擎模式</label>
-            <select
+            <label className="field-label" htmlFor="settings-field-1">{i18n.t("运行引擎模式")}</label>
+            <select id="settings-field-1"
               className="select"
               value={form.adapterMode}
               onChange={(e) => setForm({ ...form, adapterMode: e.target.value as AppSettings['adapterMode'] })}
             >
-              <option value="gemini">云端判断引擎（Gemini Decision API）</option>
-              <option value="local">本地判断模型接口（自建 / 局域网 HTTP 服务）</option>
-              <option value="mock">本地模拟模式（关键词启发式，无需 API Key 体验流程）</option>
+              <option value="gemini">{i18n.t("云端判断引擎（Gemini Decision API）")}</option>
+              <option value="local">{i18n.t("本地判断模型接口（自建 / 局域网 HTTP 服务）")}</option>
+              <option value="mock">{i18n.t("本地模拟模式（关键词启发式，无需 API Key 体验流程）")}</option>
             </select>
           </div>
 
           {form.adapterMode === 'gemini' && (
             <>
               <div>
-                <label className="field-label">判断模型 ID</label>
-                <select
+                <label className="field-label" htmlFor="settings-field-2">{i18n.t("判断模型 ID")}</label>
+                <select id="settings-field-2"
                   className="select"
                   value={
                     customDecisionModel || !DECISION_MODELS.includes(form.model as (typeof DECISION_MODELS)[number])
@@ -523,14 +531,14 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
                       {m}
                     </option>
                   ))}
-                  <option value="__custom__">自定义模型 ID…</option>
+                  <option value="__custom__">{i18n.t("自定义模型 ID…")}</option>
                 </select>
                 {(customDecisionModel ||
                   !DECISION_MODELS.includes(form.model as (typeof DECISION_MODELS)[number])) && (
-                  <input
+                  <input dir="ltr"
                     className="input"
                     style={{ marginTop: 6 }}
-                    placeholder="输入自定义判断模型 ID（如后续新版本模型）"
+                    placeholder={i18n.t("输入自定义判断模型 ID（如后续新版本模型）")}
                     value={form.model}
                     onChange={(e) => setForm({ ...form, model: e.target.value })}
                   />
@@ -538,11 +546,11 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
               </div>
 
               <div>
-                <label className="field-label">Gemini API Key（仅保存在本机 SQLite）</label>
-                <input
+                <label className="field-label" htmlFor="settings-field-3">{i18n.t("Gemini API Key（仅保存在本机 SQLite）")}</label>
+                <input id="settings-field-3"
                   className="input"
                   type="password"
-                  placeholder={settings.hasApiKey ? '已保存（保持掩码不修改，清空可移除）' : '输入 AI Studio API Key'}
+                  placeholder={settings.hasApiKey ? i18n.t("已保存（保持掩码不修改，清空可移除）") : i18n.t("输入 AI Studio API Key")}
                   value={form.geminiApiKey}
                   onChange={(e) => setForm({ ...form, geminiApiKey: e.target.value })}
                 />
@@ -553,22 +561,22 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
           {form.adapterMode === 'local' && (
             <>
               <div>
-                <label className="field-label">本地判断接口地址（POST Decisions JSON 协议）</label>
-                <input
+                <label className="field-label" htmlFor="settings-field-4">{i18n.t("本地判断接口地址（POST Decisions JSON 协议）")}</label>
+                <input dir="ltr" id="settings-field-4"
                   className="input"
                   placeholder="http://127.0.0.1:8080/v1/decisions"
                   value={form.localDecisionUrl || ''}
                   onChange={(e) => setForm({ ...form, localDecisionUrl: e.target.value })}
                 />
                 <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                  请求体：<code>{'{ model, input, questions }'}</code>，响应：<code>{'{ answers, usage?, model? }'}</code>
+                  {i18n.inline("请求体：", 0, 2)}<code>{'{ model, input, questions }'}</code>{i18n.inline("，响应：", 2, 2)}<code>{'{ answers, usage?, model? }'}</code>
                 </div>
               </div>
 
               <div className="grid-2">
                 <div>
-                  <label className="field-label">本地判断模型 ID</label>
-                  <input
+                  <label className="field-label" htmlFor="settings-field-5">{i18n.t("本地判断模型 ID")}</label>
+                  <input dir="ltr" id="settings-field-5"
                     className="input"
                     placeholder="local-decision"
                     value={form.localDecisionModel || ''}
@@ -576,11 +584,11 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
                   />
                 </div>
                 <div>
-                  <label className="field-label">接口认证 Token / API Key（可选）</label>
-                  <input
+                  <label className="field-label" htmlFor="settings-field-6">{i18n.t("接口认证 Token / API Key（可选）")}</label>
+                  <input id="settings-field-6"
                     className="input"
                     type="password"
-                    placeholder={settings.hasLocalDecisionApiKey ? '已保存（保持掩码不修改）' : '本地服务无鉴权可留空'}
+                    placeholder={settings.hasLocalDecisionApiKey ? i18n.t("已保存（保持掩码不修改）") : i18n.t("本地服务无鉴权可留空")}
                     value={form.localDecisionApiKey || ''}
                     onChange={(e) => setForm({ ...form, localDecisionApiKey: e.target.value })}
                   />
@@ -591,14 +599,14 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
 
           {form.adapterMode === 'mock' && (
             <div className="muted" style={{ fontSize: 12 }}>
-              本地模拟只匹配文本关键词，无法识别图片或核对译文语义。结果仅供体验流程。
+              {i18n.t("本地模拟只匹配文本关键词，无法识别图片或核对译文语义。结果仅供体验流程。")}
             </div>
           )}
 
           <div className="grid-2">
             <div>
-              <label className="field-label">并发数（1-6）</label>
-              <input
+              <label className="field-label" htmlFor="settings-field-7">{i18n.t("并发数（1-6）")}</label>
+              <input id="settings-field-7"
                 className="input"
                 type="number"
                 min={1}
@@ -608,8 +616,8 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
               />
             </div>
             <div>
-              <label className="field-label">低置信度复核阈值</label>
-              <input
+              <label className="field-label" htmlFor="settings-field-8">{i18n.t("低置信度复核阈值")}</label>
+              <input id="settings-field-8"
                 className="input"
                 type="number"
                 step={0.05}
@@ -623,8 +631,8 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
 
           <div className="grid-3">
             <div>
-              <label className="field-label">RPM 上限</label>
-              <input
+              <label className="field-label" htmlFor="settings-field-9">{i18n.t("RPM 上限")}</label>
+              <input id="settings-field-9"
                 className="input"
                 type="number"
                 value={form.rpm}
@@ -632,8 +640,8 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
               />
             </div>
             <div>
-              <label className="field-label">TPM 上限</label>
-              <input
+              <label className="field-label" htmlFor="settings-field-10">{i18n.t("TPM 上限")}</label>
+              <input id="settings-field-10"
                 className="input"
                 type="number"
                 value={form.tpm}
@@ -641,8 +649,8 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
               />
             </div>
             <div>
-              <label className="field-label">每日 RPD 上限</label>
-              <input
+              <label className="field-label" htmlFor="settings-field-11">{i18n.t("每日 RPD 上限")}</label>
+              <input id="settings-field-11"
                 className="input"
                 type="number"
                 value={form.rpd}
@@ -663,10 +671,10 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
           >
             <div className="space-between">
               <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-muted)' }}>
-                二、规则细化引擎（一句话生成规则）
+                {i18n.t("二、规则细化引擎（一句话生成规则）")}
               </div>
               <button className="btn btn-soft btn-sm" onClick={() => configFileInputRef.current?.click()}>
-                导入配置 JSON
+                {i18n.t("导入配置 JSON")}
               </button>
               <input
                 ref={configFileInputRef}
@@ -681,15 +689,15 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
             </div>
 
             <div>
-              <label className="field-label">规则细化方式</label>
-              <select
+              <label className="field-label" htmlFor="settings-field-12">{i18n.t("规则细化方式")}</label>
+              <select id="settings-field-12"
                 className="select"
                 value={form.refinerMode || 'd2_only'}
                 onChange={(e) => handleModeChange(e.target.value as RuleRefinerMode)}
               >
-                <option value="d2_only">使用当前判断引擎元意图路由（默认，无需额外模型）</option>
-                <option value="openai_compat">多厂商 OpenAI 兼容模型（DeepSeek / Ollama / OpenRouter 等）</option>
-                <option value="gemini_generate">Gemini 生成模型（如 gemini-2.5-flash，可复用上方 Key）</option>
+                <option value="d2_only">{i18n.t("使用当前判断引擎元意图路由（默认，无需额外模型）")}</option>
+                <option value="openai_compat">{i18n.t("多厂商 OpenAI 兼容模型（DeepSeek / Ollama / OpenRouter 等）")}</option>
+                <option value="gemini_generate">{i18n.t("Gemini 生成模型（如 gemini-2.5-flash，可复用上方 Key）")}</option>
               </select>
             </div>
 
@@ -698,17 +706,17 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
                 <div>
                   <div className="space-between" style={{ marginBottom: 4 }}>
                     <label className="field-label" style={{ marginBottom: 0 }}>
-                      预设 Provider（各 Provider 独立保存 Key 与配置）
+                      {i18n.t("预设 Provider（各 Provider 独立保存 Key 与配置）")}
                     </label>
                     <div className="settings-links">
                       {activeDocsUrl && (
                         <a className="settings-link" href={activeDocsUrl} target="_blank" rel="noopener noreferrer">
-                          API 文档 ↗
+                          {i18n.t("API 文档 ↗")}
                         </a>
                       )}
                       {activeApiKeyUrl && (
                         <a className="settings-link" href={activeApiKeyUrl} target="_blank" rel="noopener noreferrer">
-                          获取 API Key ↗
+                          {i18n.t("获取 API Key ↗")}
                         </a>
                       )}
                     </div>
@@ -724,7 +732,7 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
                       <option key={p.key} value={p.key}>
                         {p.label}
                         {p.defaultModel ? ` (${p.defaultModel})` : ''}
-                        {hasConfiguredKey(providerConfigs[p.key]) ? ' · 已配 Key' : ''}
+                        {hasConfiguredKey(providerConfigs[p.key]) ? i18n.t(" · 已配 Key") : ''}
                       </option>
                     ))}
                   </select>
@@ -732,15 +740,15 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
 
                 {form.refinerMode === 'openai_compat' && activePreset && activePreset.endpoints.length > 1 && (
                   <div>
-                    <label className="field-label">预设端点</label>
-                    <select
+                    <label className="field-label" htmlFor="settings-field-13">{i18n.t("预设端点")}</label>
+                    <select id="settings-field-13"
                       className="select"
                       value={matchedEndpoint?.url || ''}
                       onChange={(e) => {
                         if (e.target.value) updateActiveProviderField({ url: e.target.value });
                       }}
                     >
-                      {!matchedEndpoint && <option value="">自定义端点（可在下方修改）</option>}
+                      {!matchedEndpoint && <option value="">{i18n.t("自定义端点（可在下方修改）")}</option>}
                       {activePreset.endpoints.map((ep) => (
                         <option key={ep.url} value={ep.url}>
                           {ep.label} ({ep.baseUrl})
@@ -752,10 +760,10 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
 
                 {form.refinerMode === 'openai_compat' && (
                   <div>
-                    <label className="field-label">OpenAI 兼容接口地址（自动补全 /v1/chat/completions）</label>
-                    <input
+                    <label className="field-label" htmlFor="settings-field-14">{i18n.t("OpenAI 兼容接口地址（自动补全 /v1/chat/completions）")}</label>
+                    <input dir="ltr" id="settings-field-14"
                       className="input"
-                      placeholder="从上方下拉选择，或手动填写 OpenAI 兼容接口地址"
+                      placeholder={i18n.t("从上方下拉选择，或手动填写 OpenAI 兼容接口地址")}
                       value={form.refinerUrl || ''}
                       onChange={(e) => updateActiveProviderField({ url: e.target.value })}
                     />
@@ -764,7 +772,7 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
 
                 <div className="grid-2">
                   <div>
-                    <label className="field-label">细化模型名称</label>
+                    <label className="field-label">{i18n.t("细化模型名称")}</label>
                     {activePreset && activePreset.models.length > 0 ? (
                       <>
                         <select
@@ -789,17 +797,17 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
                               {m.name} ({m.id})
                             </option>
                           ))}
-                          <option value="__custom__">自定义模型 ID…</option>
+                          <option value="__custom__">{i18n.t("自定义模型 ID…")}</option>
                         </select>
                         {(customRefinerModel ||
                           !activePreset.models.some((m) => m.id === (form.refinerModel || '').trim())) && (
-                          <input
+                          <input dir="ltr"
                             className="input"
                             style={{ marginTop: 6 }}
                             placeholder={
                               form.refinerMode === 'gemini_generate'
                                 ? 'gemini-2.5-flash'
-                                : activePreset.defaultModel || '输入自定义模型名称'
+                                : activePreset.defaultModel || i18n.t("输入自定义模型名称")
                             }
                             value={form.refinerModel || ''}
                             onChange={(e) => updateActiveProviderField({ model: e.target.value })}
@@ -807,12 +815,12 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
                         )}
                       </>
                     ) : (
-                      <input
+                      <input dir="ltr"
                         className="input"
                         placeholder={
                           form.refinerMode === 'gemini_generate'
                             ? 'gemini-2.5-flash'
-                            : activePreset?.defaultModel || '如 deepseek-chat / qwen2.5:7b'
+                            : activePreset?.defaultModel || i18n.t("如 deepseek-chat / qwen2.5:7b")
                         }
                         value={form.refinerModel || ''}
                         onChange={(e) => updateActiveProviderField({ model: e.target.value })}
@@ -820,8 +828,8 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
                     )}
                   </div>
                   <div>
-                    <label className="field-label">细化模型 API Key</label>
-                    <input
+                    <label className="field-label" htmlFor="settings-field-15">{i18n.t("细化模型 API Key")}</label>
+                    <input id="settings-field-15"
                       className="input"
                       type="password"
                       placeholder={apiKeyPlaceholder}
@@ -844,30 +852,29 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSaved }) =
                 color: testOk ? 'var(--success)' : 'var(--danger)',
               }}
             >
-              {testMsg}
+              {i18n.known(testMsg)}
             </div>
           )}
 
           <div className="space-between" style={{ marginTop: 6, flexWrap: 'wrap', gap: 8 }}>
             <div className="row">
               <button className="btn" onClick={handleTest} disabled={testing}>
-                {testing ? '测试中...' : '测试判断引擎'}
+                {testing ? i18n.t("测试中...") : i18n.t("测试判断引擎")}
               </button>
               <button className="btn btn-soft" onClick={handleTestRefiner} disabled={testingRefiner}>
-                {testingRefiner ? '测试中...' : '测试细化引擎'}
+                {testingRefiner ? i18n.t("测试中...") : i18n.t("测试细化引擎")}
               </button>
             </div>
             <div className="row">
-              <button className="btn" onClick={onClose}>
-                取消
+              <button className="btn" onClick={onClose} disabled={busy}>
+                {i18n.t("取消")}
               </button>
               <button className="btn btn-primary" onClick={handleSave} disabled={saving}>
-                {saving ? '保存中...' : '保存设置'}
+                {saving ? i18n.t("保存中...") : i18n.t("保存设置")}
               </button>
             </div>
           </div>
         </div>
-      </div>
-    </div>
+    </dialog>
   );
 };

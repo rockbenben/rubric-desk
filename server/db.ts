@@ -462,6 +462,16 @@ export class WorkbenchDB {
     this.saveSync();
   }
 
+  getLocalePreference(): string | null {
+    const row = this.queryOne<{ v: string }>("SELECT v FROM app_settings WHERE k='ui-locale'");
+    return row?.v ?? null;
+  }
+
+  saveLocalePreference(value: string): void {
+    this.exec("INSERT OR REPLACE INTO app_settings (k,v) VALUES ('ui-locale',?)", [value]);
+    this.saveSync();
+  }
+
   getSettings(): AppSettings {
     const row = this.queryOne<{ v: string }>('SELECT v FROM app_settings WHERE k = ?', ['main']);
     if (!row) return { ...DEFAULT_SETTINGS };

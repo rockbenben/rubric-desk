@@ -1,3 +1,4 @@
+import * as i18n from '../i18n';
 import React, { useEffect, useRef, useState } from 'react';
 import { MAX_BODY_CHARS } from '../../shared/inputCoverage';
 import type { MaterialItem, ParsePreviewResult, RawInputFile, RawSourceRecord, SplitMode } from '../../shared/types';
@@ -83,15 +84,15 @@ export const StepImport: React.FC<Props> = ({
   const [pasteText, setPasteText] = useState('');
   const [localPath, setLocalPath] = useState('');
   const [scannedLocalPath, setScannedLocalPath] = useState('');
-  const [scanNote, setScanNote] = useState('');
-  const [dropNote, setDropNote] = useState('');
-  const [skipNote, setSkipNote] = useState('');
+  const [scanNote, setScanNote] = useState<i18n.UiMessage>('');
+  const [dropNote, setDropNote] = useState<i18n.UiMessage>('');
+  const [skipNote, setSkipNote] = useState<i18n.UiMessage>('');
   const [stagedFiles, setStagedFiles] = useState<RawInputFile[]>([]);
   const [splitMode, setSplitMode] = useState<SplitMode>('auto');
   const [preview, setPreview] = useState<ParsePreviewResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [ingesting, setIngesting] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<i18n.UiMessage>('');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -117,7 +118,7 @@ export const StepImport: React.FC<Props> = ({
         setLoading(false);
         setPreview(null);
         setError(
-          `本次上传总大小超过 ${API_BODY_LIMIT_MB} MB 上限（当前 ${formatByteSize(payloadBytes)}）。请分批上传，或使用下方「本地目录 / 文件路径只读直读」。`,
+          i18n.message("本次上传总大小超过 {0} MB 上限（当前 {1}）。请分批上传，或使用下方「本地目录 / 文件路径只读直读」。", API_BODY_LIMIT_MB, formatByteSize(payloadBytes)),
         );
       }
       return;
@@ -128,7 +129,7 @@ export const StepImport: React.FC<Props> = ({
       const res = await api.previewParse(files, mode);
       if (request === previewRequest.current) setPreview(res);
     } catch (err) {
-      if (request === previewRequest.current) setError(err instanceof Error ? err.message : String(err));
+      if (request === previewRequest.current) setError(i18n.errorMessage(err));
     } finally {
       if (request === previewRequest.current) setLoading(false);
     }
@@ -144,12 +145,12 @@ export const StepImport: React.FC<Props> = ({
       setDropNote('');
       setStagedFiles([]);
       setPreview(null);
-      setError(notice || '未检测到可支持的文件。支持单文件 ≤ 20 MB 的纯文本/字幕、DOCX/XLSX/ODS/PDF 与图片。');
+      setError(notice || i18n.message("未检测到可支持的文件。支持单文件 ≤ 20 MB 的纯文本/字幕、DOCX/XLSX/ODS/PDF 与图片。"));
       return;
     }
     setDropNote(
       autoSwitched
-        ? `已自动切换至批量处理并载入 ${outcome.files.length} 个文件，确认整理预览后点击「确认导入」即可。`
+        ? i18n.message("已自动切换至批量处理并载入 {0} 个文件，确认整理预览后点击「确认导入」即可。", outcome.files.length)
         : '',
     );
     setStagedFiles(outcome.files);
@@ -173,7 +174,7 @@ export const StepImport: React.FC<Props> = ({
     } catch (err) {
       if (request === previewRequest.current) {
         setLoading(false);
-        setError(`读取拖入内容失败：${err instanceof Error ? err.message : String(err)}`);
+        setError(i18n.message("读取拖入内容失败：{0}", i18n.errorMessage(err)));
       }
     }
   };
@@ -236,7 +237,7 @@ export const StepImport: React.FC<Props> = ({
     } catch (err) {
       if (request === previewRequest.current) {
         setLoading(false);
-        setError(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
+        setError(i18n.message("读取文件失败：{0}", i18n.errorMessage(err)));
       }
     }
   };
@@ -260,7 +261,7 @@ export const StepImport: React.FC<Props> = ({
     setSkipNote('');
     setDropNote('');
     const file: RawInputFile = {
-      name: nameOverride || '粘贴的原始内容.txt',
+      name: nameOverride || i18n.t("粘贴的原始内容.txt"),
       relativePath: nameOverride || 'pasted-content',
       mimeType: 'text/plain',
       content: text,
@@ -286,10 +287,10 @@ export const StepImport: React.FC<Props> = ({
       setSplitMode(mode);
       setPreview(res.preview);
       setScanNote(
-        `已只读读取本地路径：${res.rootPath}（共 ${res.files.length} 个文件${res.skippedCount > 0 ? `，跳过 ${res.skippedCount} 个不支持或过大文件` : ''}${res.truncated ? '，已达单次 200 文件上限' : ''}）`,
+        i18n.message("已只读读取本地路径：{0}（共 {1} 个文件{2}{3}）", res.rootPath, res.files.length, res.skippedCount > 0 ? i18n.message("，跳过 {0} 个不支持或过大文件", res.skippedCount) : '', res.truncated ? i18n.message("，已达单次 200 文件上限") : ''),
       );
     } catch (err) {
-      if (request === previewRequest.current) setError(err instanceof Error ? err.message : String(err));
+      if (request === previewRequest.current) setError(i18n.errorMessage(err));
     } finally {
       if (request === previewRequest.current) setLoading(false);
     }
@@ -303,7 +304,7 @@ export const StepImport: React.FC<Props> = ({
   const handleTauriPickFolder = async () => {
     const tauri = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (cmd: string) => Promise<string | null> } }).__TAURI_INTERNALS__;
     if (!tauri?.invoke) {
-      setError('当前在浏览器模式运行：请直接粘贴本地文件夹路径，或使用桌面端（Tauri）唤起系统目录选择器。');
+      setError(i18n.message("当前在浏览器模式运行：请直接粘贴本地文件夹路径，或使用桌面端（Tauri）唤起系统目录选择器。"));
       return;
     }
     try {
@@ -313,7 +314,7 @@ export const StepImport: React.FC<Props> = ({
         await handleScanLocalPath(picked);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(i18n.errorMessage(err));
     }
   };
 
@@ -340,7 +341,7 @@ export const StepImport: React.FC<Props> = ({
       await onIngested();
       onNext();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(i18n.errorMessage(err));
     } finally {
       setIngesting(false);
     }
@@ -351,9 +352,9 @@ export const StepImport: React.FC<Props> = ({
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">1. 导入任意材料（原始数据只读留存）</h2>
+            <h2 className="card-title">{i18n.t("1. 导入任意材料（原始数据只读留存）")}</h2>
             <p className="card-sub">
-              直接拖入杂乱文本、表格、聊天记录、多个文档或整个文件夹，也可以直接粘贴。系统会自动识别结构并保留原始副本，绝不破坏原文件。
+              {i18n.t("直接拖入杂乱文本、表格、聊天记录、多个文档或整个文件夹，也可以直接粘贴。系统会自动识别结构并保留原始副本，绝不破坏原文件。")}
             </p>
           </div>
           <div className="row" style={{ gap: 6 }}>
@@ -367,7 +368,7 @@ export const StepImport: React.FC<Props> = ({
                   void handlePreviewPaste(text, name);
                 }}
               >
-                示例：{label}
+                {i18n.inline("示例：", 0, 2)}{i18n.known(label)}
               </button>
             ))}
           </div>
@@ -400,16 +401,16 @@ export const StepImport: React.FC<Props> = ({
             }}
             onDrop={handleDrop}
           >
-            <p style={{ margin: '0 0 8px', fontWeight: 600 }}>拖入文件或整个文件夹到这里</p>
+            <p style={{ margin: '0 0 8px', fontWeight: 600 }}>{i18n.t("拖入文件或整个文件夹到这里")}</p>
             <p className="muted" style={{ margin: '0 0 14px' }}>
-              支持 SRT / VTT / ASS / LRC 字幕（单语按条拆分、双文件自动配对）、DOCX / XLSX / ODS / PDF / TXT / Markdown / CSV / JSON / 聊天记录 / 图片 / 多文件目录（单文件 ≤ 20 MB）
+              {i18n.t("支持 SRT / VTT / ASS / LRC 字幕（单语按条拆分、双文件自动配对）、DOCX / XLSX / ODS / PDF / TXT / Markdown / CSV / JSON / 聊天记录 / 图片 / 多文件目录（单文件 ≤ 20 MB）")}
             </p>
             <div className="row" style={{ justifyContent: 'center' }}>
               <button className="btn" onClick={() => fileInputRef.current?.click()}>
-                选择文件
+                {i18n.t("选择文件")}
               </button>
               <button className="btn" onClick={() => folderInputRef.current?.click()}>
-                选择文件夹
+                {i18n.t("选择文件夹")}
               </button>
             </div>
             <input
@@ -438,11 +439,11 @@ export const StepImport: React.FC<Props> = ({
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <label className="field-label">或直接粘贴任意杂乱内容</label>
-            <textarea
+            <label className="field-label">{i18n.t("或直接粘贴任意杂乱内容")}</label>
+            <textarea dir="auto"
               className="textarea"
               style={{ minHeight: 132 }}
-              placeholder="把零散笔记、客服留言、聊天记录、CSV 或 JSON 直接粘进来..."
+              placeholder={i18n.t("把零散笔记、客服留言、聊天记录、CSV 或 JSON 直接粘进来...")}
               value={pasteText}
               disabled={loading || ingesting}
               onChange={(e) => {
@@ -451,25 +452,25 @@ export const StepImport: React.FC<Props> = ({
               }}
             />
             <div className="space-between">
-              <span className="muted">系统会先生成可调整的整理预览，确认后再入库</span>
+              <span className="muted">{i18n.t("系统会先生成可调整的整理预览，确认后再入库")}</span>
               <button
                 className="btn btn-primary"
                 disabled={!pasteText.trim() || loading}
                 onClick={() => handlePreviewPaste()}
               >
-                {loading ? '识别中...' : '识别结构并预览'}
+                {loading ? i18n.t("识别中...") : i18n.t("识别结构并预览")}
               </button>
             </div>
           </div>
         </div>
 
         <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-          <label className="field-label">本地目录 / 文件路径只读直读（适合大文件夹、DOCX/XLSX/PDF 混合目录）</label>
+          <label className="field-label">{i18n.t("本地目录 / 文件路径只读直读（适合大文件夹、DOCX/XLSX/PDF 混合目录）")}</label>
           <div className="row">
-            <input
+            <input dir="ltr"
               className="input"
               style={{ flex: 1 }}
-              placeholder="输入本机路径，例如 D:\Documents\客户反馈 或 C:\Users\...\report.docx"
+              placeholder={i18n.t("输入本机路径，例如 D:\\Documents\\客户反馈 或 C:\\Users\\...\\report.docx")}
               value={localPath}
               onChange={(e) => setLocalPath(e.target.value)}
               onKeyDown={(e) => {
@@ -477,34 +478,34 @@ export const StepImport: React.FC<Props> = ({
               }}
             />
             <button className="btn btn-soft" disabled={loading || !localPath.trim()} onClick={() => handleScanLocalPath()}>
-              {loading ? '读取中...' : '只读扫描路径'}
+              {loading ? i18n.t("读取中...") : i18n.t("只读扫描路径")}
             </button>
             {hasTauriPicker && (
               <button className="btn" disabled={loading || ingesting} onClick={handleTauriPickFolder}>
-                桌面端选目录
+                {i18n.t("桌面端选目录")}
               </button>
             )}
           </div>
           {scanNote && (
-            <div style={{ marginTop: 8, fontSize: 12, color: 'var(--success)' }}>{scanNote}</div>
+            <div style={{ marginTop: 8, fontSize: 12, color: 'var(--success)' }}>{i18n.known(scanNote)}</div>
           )}
         </div>
 
         {dropNote && !error && (
           <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: 'var(--primary-soft)', color: 'var(--primary)', fontSize: 13 }}>
-            {dropNote}
+            {i18n.known(dropNote)}
           </div>
         )}
 
         {skipNote && !error && (
           <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: 'var(--warn-soft, var(--surface-subtle))', color: 'var(--warn)', fontSize: 13 }}>
-            {skipNote}
+            {i18n.known(skipNote)}
           </div>
         )}
 
         {error && (
           <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: 13 }}>
-            {error}
+            {i18n.known(error)}
           </div>
         )}
       </div>
@@ -514,11 +515,11 @@ export const StepImport: React.FC<Props> = ({
           <div className="card-header">
             <div>
               <div className="row" style={{ marginBottom: 4 }}>
-                <h3 className="card-title">自动整理预览</h3>
-                <span className="badge badge-blue">{preview.structureLabel}</span>
-                <span className="badge badge-green">共识别 {preview.totalItems} 条材料</span>
+                <h3 className="card-title">{i18n.t("自动整理预览")}</h3>
+                <span className="badge badge-blue">{i18n.known(preview.structureLabel)}</span>
+                <span className="badge badge-green">{i18n.inline("共识别", 0, 1)}{preview.totalItems}{i18n.inline("条材料", 1, 0)}</span>
               </div>
-              <p className="card-sub">{preview.confidenceNote}</p>
+              <p className="card-sub">{i18n.known(preview.confidenceNote)}</p>
             </div>
             <div className="row">
               <select
@@ -529,33 +530,33 @@ export const StepImport: React.FC<Props> = ({
               >
                 {preview.availableSplitModes.map((opt) => (
                   <option key={opt.value} value={opt.value}>
-                    拆分方式：{opt.label}
+                    {i18n.inline("拆分方式：", 0, 2)}{i18n.known(opt.label)}
                   </option>
                 ))}
               </select>
               <button className="btn btn-primary" disabled={ingesting || preview.totalItems === 0} onClick={handleCommitIngest}>
-                {ingesting ? '保存中...' : `确认导入这 ${preview.totalItems} 条材料 →`}
+                {ingesting ? i18n.t("保存中...") : i18n.t("确认导入这 {0} 条材料 →", preview.totalItems)}
               </button>
             </div>
           </div>
 
           {['long_text', 'paragraph', 'heading'].includes(preview.appliedSplitMode) && preview.totalItems > 1 ? (
             <div className="row" role="status">
-              各段独立判断。需要对照前后文时，按整篇导入并在第 3 步调整正文上限（最多 {MAX_BODY_CHARS} 字）。
-              <button className="btn btn-sm" disabled={ingesting || loading} onClick={() => handleSplitChange('whole_document')}>预览整篇判断</button>
+              {i18n.inline("各段独立判断。需要对照前后文时，按整篇导入并在第 3 步调整正文上限（最多", 0, 1)}{MAX_BODY_CHARS}{i18n.inline("字）。", 1, 2)}
+              <button className="btn btn-sm" disabled={ingesting || loading} onClick={() => handleSplitChange('whole_document')}>{i18n.t("预览整篇判断")}</button>
             </div>
           ) : preview.items.some(item => item.primaryText.length > 20000) && (
             <div className="row" role="status">
               {preview.items.some(item => item.primaryText.length > MAX_BODY_CHARS)
-                ? '单条正文超过 60000 字，整篇判断会截断后文。'
-                : '需要关联前后文时，请保留整篇，并在第 3 步将上限调至最长正文。分段后各段独立判断。'}
-              <button className="btn btn-sm" disabled={ingesting || loading} onClick={() => handleSplitChange('long_text')}>预览长文分段</button>
+                ? i18n.t("单条正文超过 60000 字，整篇判断会截断后文。")
+                : i18n.t("需要关联前后文时，请保留整篇，并在第 3 步将上限调至最长正文。分段后各段独立判断。")}
+              <button className="btn btn-sm" disabled={ingesting || loading} onClick={() => handleSplitChange('long_text')}>{i18n.t("预览长文分段")}</button>
             </div>
           )}
 
           {preview.detectedFields.length > 0 && (
             <div className="pill-list" style={{ marginBottom: 12 }}>
-              <span className="muted">识别到的附加字段：</span>
+              <span className="muted">{i18n.t("识别到的附加字段：")}</span>
               {preview.detectedFields.map((f) => (
                 <span key={f} className="badge">
                   {f}
@@ -580,7 +581,7 @@ export const StepImport: React.FC<Props> = ({
           </div>
           {preview.totalItems > 6 && (
             <p className="muted" style={{ marginTop: 10 }}>
-              仅预览前 6 条，确认导入后将全部保存至本地 SQLite 并保留原始只读快照。
+              {i18n.t("仅预览前 6 条，确认导入后将全部保存至本地 SQLite 并保留原始只读快照。")}
             </p>
           )}
         </div>
@@ -590,11 +591,11 @@ export const StepImport: React.FC<Props> = ({
         <div className="card">
           <div className="space-between">
             <div>
-              <h3 className="card-title">当前工作区已有 {existingItems.length} 条材料</h3>
-              <p className="card-sub">你可以继续追加导入新材料（支持增量处理），或直接前往下一步设定处理目标。</p>
+              <h3 className="card-title">{i18n.inline("当前工作区已有", 0, 1)}{existingItems.length}{i18n.inline("条材料", 1, 0)}</h3>
+              <p className="card-sub">{i18n.t("你可以继续追加导入新材料（支持增量处理），或直接前往下一步设定处理目标。")}</p>
             </div>
             <button className="btn btn-primary" onClick={onNext}>
-              下一步：设定目标与规则 →
+              {i18n.t("下一步：设定目标与规则 →")}
             </button>
           </div>
 
@@ -602,10 +603,10 @@ export const StepImport: React.FC<Props> = ({
             <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
               <div className="space-between" style={{ marginBottom: 8 }}>
                 <span className="field-label" style={{ margin: 0 }}>
-                  已留存原始只读快照（{rawSources.length} 份 · 只读防篡改）
+                  {i18n.inline("已留存原始只读快照（", 0, 2)}{rawSources.length}{i18n.inline("份 · 只读防篡改）", 1, 0)}
                 </span>
                 <span className="muted" style={{ fontSize: 12 }}>
-                  仅保存在本机 SQLite，随时可核对原始文本
+                  {i18n.t("仅保存在本机 SQLite，随时可核对原始文本")}
                 </span>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -636,13 +637,13 @@ export const StepImport: React.FC<Props> = ({
                           const full = await api.getRawSource(workspaceId, rs.id);
                           setViewingRaw(full);
                         } catch (err) {
-                          setError(err instanceof Error ? err.message : String(err));
+                          setError(i18n.errorMessage(err));
                         } finally {
                           setLoadingRawId('');
                         }
                       }}
                     >
-                      {loadingRawId === rs.id ? '读取中...' : '查看只读原文'}
+                      {loadingRawId === rs.id ? i18n.t("读取中...") : i18n.t("查看只读原文")}
                     </button>
                   </div>
                 ))}
@@ -659,11 +660,11 @@ export const StepImport: React.FC<Props> = ({
                 >
                   <div className="space-between" style={{ marginBottom: 8 }}>
                     <div className="row" style={{ fontSize: 13 }}>
-                      <strong>只读原始快照：{viewingRaw.name}</strong>
+                      <strong>{i18n.inline("只读原始快照：", 0, 2)}{viewingRaw.name}</strong>
                       <span className="badge">SHA256: {viewingRaw.contentHash.slice(0, 16)}</span>
                     </div>
                     <button className="btn btn-sm" onClick={() => setViewingRaw(null)}>
-                      收起
+                      {i18n.t("收起")}
                     </button>
                   </div>
                   <pre

@@ -1,3 +1,4 @@
+import * as i18n from './i18n';
 import type { RawInputFile } from '../shared/types';
 import {
   BATCH_MAX_FILE_BYTES,
@@ -116,7 +117,7 @@ export async function readBrowserFile(
     return {
       skipped: {
         name: file.name,
-        reason: `超过 20 MB 单文件上限（当前 ${formatByteSize(file.size)}）`,
+        reason: i18n.source("超过 20 MB 单文件上限（当前 {0}）", formatByteSize(file.size)),
       },
     };
   }
@@ -148,7 +149,7 @@ export async function readBrowserFile(
           return {
             skipped: {
               name: file.name,
-              reason: '不支持的二进制格式',
+              reason: i18n.source("不支持的二进制格式"),
             },
           };
         }
@@ -171,33 +172,35 @@ export async function readBrowserFile(
     return {
       skipped: {
         name: file.name,
-        reason: '不支持的文件格式',
+        reason: i18n.source("不支持的文件格式"),
       },
     };
   } catch {
     return {
       skipped: {
         name: file.name,
-        reason: '文件无法读取（可能被占用或无权限）',
+        reason: i18n.source("文件无法读取（可能被占用或无权限）"),
       },
     };
   }
 }
 
-export function formatSkippedNotice(skipped: SkippedFile[], truncated = false): string {
-  const parts: string[] = [];
+export function formatSkippedNotice(skipped: SkippedFile[], truncated = false): i18n.UiMessage {
+  const notices: i18n.UiMessage[] = [];
   if (skipped.length > 0) {
-    const sample = skipped
-      .slice(0, 5)
-      .map((s) => `${s.name}（${s.reason}）`)
-      .join('、');
-    const more = skipped.length > 5 ? ` 等 ${skipped.length} 个文件` : '';
-    parts.push(`已跳过 ${skipped.length} 个文件：${sample}${more}`);
+    const details: unknown[] = [];
+    for (const skippedFile of skipped.slice(0, 5)) {
+      if (details.length > 0) details.push(i18n.message('、'));
+      details.push(i18n.parts(skippedFile.name, i18n.message('（{0}）', i18n.knownMessage(skippedFile.reason))));
+    }
+    const more = skipped.length > 5 ? i18n.message(" 等 {0} 个文件", skipped.length) : '';
+    notices.push(i18n.message("已跳过 {0} 个文件：{1}{2}", skipped.length, i18n.parts(...details), more));
   }
   if (truncated) {
-    parts.push(`已达到单次 ${MAX_BATCH_FILES} 个文件上限，其余文件未导入。`);
+    if (notices.length > 0) notices.push(i18n.message('；'));
+    notices.push(i18n.message("已达到单次 {0} 个文件上限，其余文件未导入。", MAX_BATCH_FILES));
   }
-  return parts.join('；');
+  return notices.length > 0 ? i18n.parts(...notices) : '';
 }
 
 export async function readCapturedDrop(captured: CapturedDrop): Promise<ReadFilesOutcome> {
@@ -231,7 +234,7 @@ export async function readCapturedDrop(captured: CapturedDrop): Promise<ReadFile
       } catch {
         skipped.push({
           name: entry.name,
-          reason: '文件无法读取（可能被占用或无权限）',
+          reason: i18n.source("文件无法读取（可能被占用或无权限）"),
         });
       }
       return;
@@ -260,7 +263,7 @@ export async function readCapturedDrop(captured: CapturedDrop): Promise<ReadFile
       } catch {
         skipped.push({
           name: entry.name,
-          reason: '目录无法读取（可能无访问权限）',
+          reason: i18n.source("目录无法读取（可能无访问权限）"),
         });
         return;
       }
@@ -295,11 +298,11 @@ export async function resolveSingleDropRoute(file: File): Promise<Exclude<Single
     const sample = new Uint8Array(await file.slice(0, 8192).arrayBuffer());
     const sniffed = routeSingleDroppedFile({ name: file.name, type: file.type, size: file.size }, sample);
     if (sniffed.target !== 'needs_sniff') return sniffed;
-    return { target: 'error', message: '无法识别该文件格式，请使用批量处理。' };
+    return { target: 'error', message: i18n.source("无法识别该文件格式，请使用批量处理。") };
   } catch {
     return {
       target: 'error',
-      message: '无法读取该文件（可能为文件夹或缺少读取权限）。文件夹或多文件请使用批量处理。',
+      message: i18n.source("无法读取该文件（可能为文件夹或缺少读取权限）。文件夹或多文件请使用批量处理。"),
     };
   }
 }

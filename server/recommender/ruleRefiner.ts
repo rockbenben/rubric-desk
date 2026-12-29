@@ -11,9 +11,12 @@ import {
   findProvider,
 } from '../../shared/providerCatalog.generated.js';
 import { synthesizeRulesFromGoal, type DraftRule } from './goalParser.js';
+import type { LocalRuleSummary } from '../../shared/i18n-core.js';
 
 export interface SynthesizeResult {
   summary: string;
+  localSummary?: LocalRuleSummary;
+  externalFailure?: string;
   engineUsed: 'd2_meta' | 'local_heuristic' | 'openai_compat' | 'gemini_generate';
   domainScene?: string;
   needsCustomCategories: boolean;
@@ -121,6 +124,7 @@ export async function synthesizeRulesWithD2(params: {
     );
     return {
       summary: local.summary,
+      localSummary: { d2Unavailable: false },
       engineUsed: 'local_heuristic',
       needsCustomCategories: hasGenericChoice,
       rules: local.rules,
@@ -222,6 +226,7 @@ export async function synthesizeRulesWithD2(params: {
     );
     return {
       summary: `${local.summary}（D2 元路由暂不可用，已回退本地拆解）`,
+      localSummary: { d2Unavailable: true },
       engineUsed: 'local_heuristic',
       needsCustomCategories: hasGenericChoice,
       rules: local.rules,

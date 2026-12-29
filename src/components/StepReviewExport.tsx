@@ -1,3 +1,4 @@
+import * as i18n from '../i18n';
 import React, { useEffect, useMemo, useState } from 'react';
 import type { DecisionResult, DecisionRule, HumanReview, MaterialItem, ProcessingScheme } from '../../shared/types';
 import { presets } from '../../shared/quick';
@@ -36,8 +37,8 @@ export const StepReviewExport: React.FC<Props> = ({
   const [noteVal, setNoteVal] = useState('');
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [notice, setNotice] = useState('');
-  const [error, setError] = useState('');
+  const [notice, setNotice] = useState<i18n.UiMessage>('');
+  const [error, setError] = useState<i18n.UiMessage>('');
 
   const resultMap = useMemo(() => {
     const m = new Map<string, DecisionResult>();
@@ -175,10 +176,10 @@ export const StepReviewExport: React.FC<Props> = ({
       a.href = url;
       a.download = filename;
       a.click();
-      setNotice(`已请求下载「${filename}」，共 ${itemIds?.length ?? items.length} 条。请在下载目录中查看。`);
+      setNotice(i18n.message("已请求下载「{0}」，共 {1} 条。请在下载目录中查看。", filename, itemIds?.length ?? items.length));
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(i18n.errorMessage(err));
     } finally {
       setExporting(false);
     }
@@ -201,7 +202,7 @@ export const StepReviewExport: React.FC<Props> = ({
       setNoteVal('');
       await onReviewed();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(i18n.errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -221,14 +222,14 @@ export const StepReviewExport: React.FC<Props> = ({
         sourceItemId: item.id,
         polarity,
         text: sampleText,
-        note: '来自人工复核反哺',
+        note: i18n.t("来自人工复核反哺"),
       });
       await onReviewed();
       setNotice(
-        `已将该条目加入「${rule.name}」的${polarity === 'positive' ? '正例' : '反例'}示范，规则版本已自动递增，回到「批量执行」可一键增量重评。`,
+        i18n.message("已将该条目加入「{0}」的{1}示范，规则版本已自动递增，回到「批量执行」可一键增量重评。", rule.name, polarity === 'positive' ? i18n.message("正例") : i18n.message("反例")),
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(i18n.errorMessage(e));
     } finally {
       setSaving(false);
     }
@@ -242,9 +243,9 @@ export const StepReviewExport: React.FC<Props> = ({
       const threshold = Math.max(0.85, lowConfidenceThreshold);
       const res = await api.bulkApproveReviews(workspaceId, threshold, filteredItems.map(item => item.id));
       await onReviewed();
-      setNotice(`已一键批量确认 ${res.approvedCount} 条高置信度（≥${Math.round(threshold * 100)}%）结果，剩余低置信度条目可重点复核。`);
+      setNotice(i18n.message("已一键批量确认 {0} 条高置信度（≥{1}%）结果，剩余低置信度条目可重点复核。", res.approvedCount, Math.round(threshold * 100)));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(i18n.errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -256,25 +257,25 @@ export const StepReviewExport: React.FC<Props> = ({
         <div className="card">
           <div className="card-header">
             <div>
-              <h3 className="card-title">规则结论分布总览</h3>
-              <p className="card-sub">已自动融合人工改判结论，点击任意结论条可快速筛选对应材料。</p>
+              <h3 className="card-title">{i18n.t("规则结论分布总览")}</h3>
+              <p className="card-sub">{i18n.t("已自动融合人工改判结论，点击任意结论条可快速筛选对应材料。")}</p>
             </div>
             <button className="btn btn-soft btn-sm" disabled={saving || !filteredItems.length} onClick={handleBulkApprove}>
-              确认{isFiltered ? "筛选范围" : "全部材料"}内高置信度结果（≥{Math.round(Math.max(0.85, lowConfidenceThreshold) * 100)}%）
+              {i18n.inline("确认", 0, 2)}{isFiltered ? i18n.t("筛选范围") : i18n.t("全部材料")}{i18n.inline("内高置信度结果（≥", 2, 2)}{Math.round(Math.max(0.85, lowConfidenceThreshold) * 100)}%）
             </button>
           </div>
           <div className="grid-3">
             {ruleStats.map((st) => (
               <div key={st.rule.id} className="item-card">
                 <div className="space-between">
-                  <strong style={{ fontSize: 13 }}>{st.rule.name}</strong>
+                  <strong style={{ fontSize: 13 }}>{i18n.ruleField(st.rule, "name")}</strong>
                   <span className="badge badge-blue">
-                    {st.rule.questionType === 'noul' ? '是非' : st.rule.questionType === 'choice' ? '分类' : '评分'}
+                    {st.rule.questionType === 'noul' ? i18n.t("是非") : st.rule.questionType === 'choice' ? i18n.t("分类") : i18n.t("评分")}
                   </span>
                 </div>
                 <div className="muted" style={{ fontSize: 12 }}>
-                  已评 {st.total} 条 · 低置信度 {st.lowConfCount} 条
-                  {st.avgScore !== null ? ` · 平均分 ${st.avgScore}` : ''}
+                  {i18n.inline("已评", 0, 1)}{st.total}{i18n.inline("条 · 低置信度", 1, 1)}{st.lowConfCount}{i18n.inline("条", 1, 2)}
+                  {st.avgScore !== null ? i18n.t(" · 平均分 {0}", st.avgScore) : ''}
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
                   {st.breakdown.map(([label, count]) => {
@@ -290,7 +291,7 @@ export const StepReviewExport: React.FC<Props> = ({
                           borderRadius: 4,
                           background: active ? 'var(--accent-soft)' : 'transparent',
                         }}
-                        title="点击筛选该结论下的全部材料"
+                        title={i18n.t("点击筛选该结论下的全部材料")}
                         onClick={() => {
                           if (active) {
                             setVerdictFilterRuleId('');
@@ -302,7 +303,7 @@ export const StepReviewExport: React.FC<Props> = ({
                         }}
                       >
                         <div className="space-between">
-                          <span>{label}</span>
+                          <span>{i18n.verdictLabel(st.rule, label)}</span>
                           <span>
                             {count} ({pct}%)
                           </span>
@@ -323,9 +324,9 @@ export const StepReviewExport: React.FC<Props> = ({
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">5. 人工复核与结果导出</h2>
+            <h2 className="card-title">{i18n.t("5. 人工复核与结果导出")}</h2>
             <p className="card-sub">
-              支持关键词搜索、按规则结论筛选与低置信度优先复核；导出生成全新文件，原始材料始终保持不变。
+              {i18n.t("支持关键词搜索、按规则结论筛选与低置信度优先复核；导出生成全新文件，原始材料始终保持不变。")}
             </p>
           </div>
           <div className="row" style={{ flexWrap: 'wrap' }}>
@@ -336,7 +337,7 @@ export const StepReviewExport: React.FC<Props> = ({
                   checked={exportFilteredOnly}
                   onChange={(e) => setExportFilteredOnly(e.target.checked)}
                 />
-                仅导出当前筛选（{filteredItems.length} 条）
+                {i18n.inline("仅导出当前筛选（", 2, 2)}{filteredItems.length}{i18n.inline("条）", 1, 0)}
               </label>
             )}
             <button
@@ -344,59 +345,55 @@ export const StepReviewExport: React.FC<Props> = ({
               disabled={exporting || (exportFilteredOnly && !filteredItems.length)}
               onClick={() => void handleExport('xlsx')}
             >
-              导出 Excel (.xlsx)
+              {i18n.t("导出 Excel (.xlsx)")}
             </button>
             <button
               className="btn btn-soft btn-sm"
               disabled={exporting || (exportFilteredOnly && !filteredItems.length)}
               onClick={() => void handleExport('csv')}
             >
-              导出 CSV
+              {i18n.t("导出 CSV")}
             </button>
             <button
               className="btn btn-sm"
               disabled={exporting || (exportFilteredOnly && !filteredItems.length)}
               onClick={() => void handleExport('json')}
             >
-              导出 JSON
+              {i18n.t("导出 JSON")}
             </button>
             <button
               className="btn btn-sm"
               disabled={exporting || (exportFilteredOnly && !filteredItems.length)}
               onClick={() => void handleExport('md')}
             >
-              导出 Markdown
+              {i18n.t("导出 Markdown")}
             </button>
           </div>
         </div>
 
-        {notice && <div role="status" style={{ marginBottom: 12, color: 'var(--success)', fontSize: 13 }}>{notice}</div>}
+        {notice && <div role="status" style={{ marginBottom: 12, color: 'var(--success)', fontSize: 13 }}>{i18n.known(notice)}</div>}
         {error && (
           <div style={{ marginBottom: 12, padding: '8px 12px', borderRadius: 8, background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: 13 }}>
-            {error}
+            {i18n.known(error)}
           </div>
         )}
 
         <div className="row" style={{ marginBottom: 10, flexWrap: 'wrap' }}>
           <button className={`btn btn-sm ${filter === 'all' ? 'btn-soft' : ''}`} onClick={() => setFilter('all')}>
-            全部材料（{items.length}）
-          </button>
+            {i18n.inline("全部材料（", 0, 2)}{items.length}{i18n.t("）")}</button>
           <button className={`btn btn-sm ${filter === 'low_conf' ? 'btn-soft' : ''}`} onClick={() => setFilter('low_conf')}>
-            低置信度优先（{lowConfItemCount}）
-          </button>
+            {i18n.inline("低置信度优先（", 0, 2)}{lowConfItemCount}{i18n.t("）")}</button>
           <button className={`btn btn-sm ${filter === 'failed' ? 'btn-soft' : ''}`} onClick={() => setFilter('failed')}>
-            失败/安全拦截（{failedItemCount}）
-          </button>
+            {i18n.inline("失败/安全拦截（", 0, 2)}{failedItemCount}{i18n.t("）")}</button>
           <button className={`btn btn-sm ${filter === 'reviewed' ? 'btn-soft' : ''}`} onClick={() => setFilter('reviewed')}>
-            已人工复核（{reviewedItemCount}）
-          </button>
+            {i18n.inline("已人工复核（", 0, 2)}{reviewedItemCount}{i18n.t("）")}</button>
         </div>
 
         <div className="row" style={{ marginBottom: 14, flexWrap: 'wrap' }}>
           <input
             className="input"
             style={{ flex: 1, minWidth: 200 }}
-            placeholder="搜索标题、正文、路径或字段关键词..."
+            placeholder={i18n.t("搜索标题、正文、路径或字段关键词...")}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -411,10 +408,10 @@ export const StepReviewExport: React.FC<Props> = ({
                   setVerdictFilterValue('');
                 }}
               >
-                <option value="">按规则筛选：全部规则</option>
+                <option value="">{i18n.t("按规则筛选：全部规则")}</option>
                 {rules.map((r) => (
                   <option key={r.id} value={r.id}>
-                    {r.name}
+                    {i18n.ruleField(r, "name")}
                   </option>
                 ))}
               </select>
@@ -425,7 +422,7 @@ export const StepReviewExport: React.FC<Props> = ({
                   value={verdictFilterValue}
                   onChange={(e) => setVerdictFilterValue(e.target.value)}
                 >
-                  <option value="">全部结论</option>
+                  <option value="">{i18n.t("全部结论")}</option>
                   {availableVerdictsForSelectedRule.map((v) => (
                     <option key={v} value={v}>
                       {v}
@@ -446,13 +443,13 @@ export const StepReviewExport: React.FC<Props> = ({
                 setExportFilteredOnly(false);
               }}
             >
-              重置筛选
+              {i18n.t("重置筛选")}
             </button>
           )}
         </div>
 
         {filteredItems.length === 0 ? (
-          <p className="muted">当前筛选条件下没有条目。</p>
+          <p className="muted">{i18n.t("当前筛选条件下没有条目。")}</p>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             {filteredItems.map((item) => (
@@ -470,7 +467,7 @@ export const StepReviewExport: React.FC<Props> = ({
                             : ''
                       }`}
                     >
-                      {item.status}
+                      {i18n.materialStatus(item.status)}
                     </span>
                   </div>
                 </div>
@@ -479,7 +476,7 @@ export const StepReviewExport: React.FC<Props> = ({
                   {item.primaryText.length > 260 ? '...' : ''}
                 </p>
                 {item.lastError && (
-                  <div style={{ fontSize: 12, color: 'var(--danger)' }}>错误记录：{item.lastError}</div>
+                  <div style={{ fontSize: 12, color: 'var(--danger)' }}>{i18n.inline("错误记录：", 0, 2)}{i18n.known(item.lastError)}</div>
                 )}
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
@@ -509,22 +506,22 @@ export const StepReviewExport: React.FC<Props> = ({
                       >
                         <div className="space-between" style={{ flexWrap: 'wrap', gap: 6 }}>
                           <div className="row" style={{ fontSize: 13, flexWrap: 'wrap' }}>
-                            <strong>{rule.name}</strong>
+                            <strong>{i18n.ruleField(rule, "name")}</strong>
                             <span>AI：{res ? (predictedScore !== undefined
-                              ? res.verdictLabel.split(' (')[0] + ' · 原判 ' + predictedScore + ' 分'
-                              : res.verdictLabel) : '未评估'}</span>
+                              ? res.verdictLabel.split(' (')[0] + i18n.t(" · 原判 ") + predictedScore + i18n.t(" 分")
+                              : i18n.verdictLabel(rule, res.verdictLabel)) : i18n.t("未评估")}</span>
                             {res && (
                               <span
                                 className={`badge ${
                                   res.confidence < lowConfidenceThreshold ? 'badge-warn' : 'badge-green'
                                 }`}
                               >
-                                置信度 {Math.round(res.confidence * 100)}%
+                                {i18n.inline("置信度", 0, 1)}{Math.round(res.confidence * 100)}%
                               </span>
                             )}
                             {rev && (
                               <span className="badge badge-blue">
-                                {rev.automatic ? '批量确认 · 未计入准确率' : rev.status === 'overridden' ? `人工改判为 ${rev.overrideVerdict}` : '人工已确认'}
+                                {rev.automatic ? i18n.t("批量确认 · 未计入准确率") : rev.status === 'overridden' ? i18n.t("人工改判为 {0}", i18n.verdictLabel(rule, rev.overrideVerdict)) : i18n.t("人工已确认")}
                                 {rev.note ? `（${rev.note}）` : ''}
                               </span>
                             )}
@@ -535,7 +532,7 @@ export const StepReviewExport: React.FC<Props> = ({
                               disabled={saving || !res}
                               onClick={() => handleSaveReview(item.id, rule.id, 'approved', res?.verdictLabel || '', '')}
                             >
-                              确认无误
+                              {i18n.t("确认无误")}
                             </button>
                             <button
                               className="btn btn-sm"
@@ -546,23 +543,23 @@ export const StepReviewExport: React.FC<Props> = ({
                                 setNoteVal(rev?.note || '');
                               }}
                             >
-                              人工改判
+                              {i18n.t("人工改判")}
                             </button>
                             <button
                               className="btn btn-sm"
                               disabled={saving}
-                              title="将此条目作为正例示范教给该规则"
+                              title={i18n.t("将此条目作为正例示范教给该规则")}
                               onClick={() => handleFeedbackExample(rule, item, 'positive')}
                             >
-                              +正例
+                              {i18n.t("+正例")}
                             </button>
                             <button
                               className="btn btn-sm"
                               disabled={saving}
-                              title="将此条目作为反例示范教给该规则"
+                              title={i18n.t("将此条目作为反例示范教给该规则")}
                               onClick={() => handleFeedbackExample(rule, item, 'negative')}
                             >
-                              +反例
+                              {i18n.t("+反例")}
                             </button>
                           </div>
                         </div>
@@ -572,23 +569,23 @@ export const StepReviewExport: React.FC<Props> = ({
                           expected={expected} schemes={schemes} onSaved={onReviewed} reason={rev?.note}/>}
                         {isEditing && (
                           <div className="row">
-                            {source ? <select aria-label="正确答案" className="select" style={{ flex: 1, minWidth: 0 }}
+                            {source ? <select aria-label={i18n.t("正确答案")} className="select" style={{ flex: 1, minWidth: 0 }}
                               value={overrideVal} onChange={e => setOverrideVal(e.target.value)}>
-                              <option value="">选择正确答案</option>
+                              <option value="">{i18n.t("选择正确答案")}</option>
                               {answers(rule).map((answer, i) => <option key={answer} value={answer}>
-                                {rule.questionType === 'score' ? rule.scoreCriteria?.[i] ?? answer : answer}
+                                {rule.questionType === 'score' ? rule.scoreCriteria?.[i] ?? answer : i18n.answerLabel(rule, answer)}
                               </option>)}
                             </select> : <input
                               className="input"
                               style={{ flex: 1 }}
-                              placeholder="输入人工最终结论..."
+                              placeholder={i18n.t("输入人工最终结论...")}
                               value={overrideVal}
                               onChange={(e) => setOverrideVal(e.target.value)}
                             />}
                             <input
                               className="input"
                               style={{ flex: 1 }}
-                              placeholder="复核备注（可选）"
+                              placeholder={i18n.t("复核备注（可选）")}
                               value={noteVal}
                               onChange={(e) => setNoteVal(e.target.value)}
                             />
@@ -599,7 +596,7 @@ export const StepReviewExport: React.FC<Props> = ({
                                 handleSaveReview(item.id, rule.id, 'overridden', overrideVal.trim(), noteVal.trim())
                               }
                             >
-                              保存改判
+                              {i18n.t("保存改判")}
                             </button>
                           </div>
                         )}

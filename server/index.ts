@@ -1,3 +1,4 @@
+import { matchLocale, type Locale } from '../shared/i18n-core.js';
 import { conflicts, reservedMessage } from './engine/holdout.js';
 import { releaseIssue } from '../shared/release.js';
 import { textLimit } from '../shared/inputCoverage.js';
@@ -12,7 +13,6 @@ import { quickRouter } from './quick.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import cors from 'cors';
 import type {
   AppSettings,
   AppSettingsView,
@@ -46,29 +46,20 @@ export async function createApp(dbPath?: string) {
   const runner = new BatchRunner(db);
 
   const app = express();
-  app.post('/api/desktop/shortcuts', desktopSession);
-  app.use('/api/backtests', (req, res, next) => {
-    const site = req.get('sec-fetch-site');
-    if (site && site !== 'same-origin') return res.sendStatus(403);
-    next();
-  });
-  const LOOPBACK_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+  // The desktop and Vite proxy are both same-origin. A different loopback port
+  // is a different origin and must not read or modify the private workspace.
   app.use('/api', (req, res, next) => {
+    const host = req.get('host') ?? '';
     const site = req.get('sec-fetch-site');
     const origin = req.get('origin');
-    if (site === 'cross-site' || (origin && !LOOPBACK_ORIGIN_RE.test(origin))) {
+    if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host) ||
+        (site && site !== 'same-origin' && site !== 'none') ||
+        (origin && origin !== `${req.protocol}://${host}`)) {
       return res.sendStatus(403);
     }
     return next();
   });
-  app.use(
-    cors({
-      origin: (origin, callback) => {
-        if (!origin || LOOPBACK_ORIGIN_RE.test(origin)) callback(null, true);
-        else callback(null, false);
-      },
-    }),
-  );
+  app.post('/api/desktop/shortcuts', desktopSession);
   app.use(express.json({ limit: `${API_BODY_LIMIT_MB}mb` }));
   app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (err && typeof err === 'object' && ('type' in err || 'status' in err)) {
@@ -96,6 +87,12 @@ export async function createApp(dbPath?: string) {
   // --- Health & Settings ---
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, engine: 'rubric-desk', defaultModel: 'gemini-decision-2' });
+  });
+  // Only the backend launched by the desktop shell may satisfy its readiness/reuse probe.
+  // A source-mode server on port 3052 must never substitute for the installed app's database.
+  app.get('/api/desktop/health', (_req, res) => {
+    if (process.env.RUBRIC_DESK_PARENT_STDIN !== '1') return res.sendStatus(404);
+    return res.json({ ok: true, engine: 'rubric-desk', desktopManaged: true });
   });
 
   const maskKey = (k?: string) => (k && k.trim() ? `${k.slice(0, 6)}...${k.slice(-4)}` : '');
@@ -274,6 +271,20 @@ export async function createApp(dbPath?: string) {
 
   app.get('/api/settings', (_req, res) => {
     res.json(toSettingsView(db.getSettings()));
+  });
+
+  // Desktop windows may receive a new loopback port when the preferred port
+  // is occupied. Persist only this UI preference independently of web storage.
+  app.get('/api/preferences/locale', (_req, res) => {
+    const saved = db.getLocalePreference();
+    res.json({ locale: saved === 'system' ? saved : matchLocale(saved) ?? null });
+  });
+  app.put('/api/preferences/locale', (req, res) => {
+    const raw = req.body?.locale;
+    const locale = raw === 'system' ? raw : matchLocale(raw);
+    if (!locale) return res.sendStatus(400);
+    db.saveLocalePreference(locale);
+    return res.json({ locale });
   });
 
   app.put('/api/settings', (req, res) => {
@@ -630,9 +641,12 @@ export async function createApp(dbPath?: string) {
           model: resolveDecisionModel(settings),
           isRealD2: hasRealDecisionEngine(settings),
         });
+        const externalFailure = err instanceof Error ? err.message : String(err);
         out = {
           ...fallback,
-          summary: `${fallback.summary}（外部细化失败：${err instanceof Error ? err.message : String(err)}，已自动回退）`,
+          localSummary: fallback.localSummary ? { ...fallback.localSummary, externalFailure } : undefined,
+          externalFailure,
+          summary: `${fallback.summary}（外部细化失败：${externalFailure}，已自动回退）`,
         };
       }
     } else {
@@ -650,6 +664,8 @@ export async function createApp(dbPath?: string) {
       const created = out.rules.map((r) => db.createRule(ws.id, r));
       return res.status(201).json({
         summary: out.summary,
+        localSummary: out.localSummary,
+        externalFailure: out.externalFailure,
         engineUsed: out.engineUsed,
         domainScene: out.domainScene,
         needsCustomCategories: out.needsCustomCategories,
@@ -843,6 +859,7 @@ export async function createApp(dbPath?: string) {
     formatRaw: string,
     filterIds: Set<string> | null,
     res: express.Response,
+    locale: Locale = "zh-CN",
   ) => {
     const ws = db.getWorkspace(workspaceId);
     if (!ws) return res.status(404).json({ error: '工作区不存在' });
@@ -857,11 +874,14 @@ export async function createApp(dbPath?: string) {
       results: db.listDecisionResults(ws.id).filter((r) => allowedIds.has(r.itemId)),
       reviews: db.listHumanReviews(ws.id).filter((r) => allowedIds.has(r.itemId)),
     };
-    const safeName = ws.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'rubric-desk';
+    // Keep readable Unicode filenames; remove control/Windows-unsafe characters, not whole scripts.
+    const safeName = ws.name.replace(/[<>:"/\\|?*\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/gu, '_')
+      .trim().replace(/[. ]+$/u, '') || 'rubric-desk';
+    const encodedName = encodeURIComponent(safeName).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
     const setAttachment = (ext: string) => {
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="rubric-desk.${ext}"; filename*=UTF-8''${encodeURIComponent(safeName)}.${ext}`,
+        `attachment; filename="rubric-desk.${ext}"; filename*=UTF-8''${encodedName}.${ext}`,
       );
     };
 
@@ -871,7 +891,7 @@ export async function createApp(dbPath?: string) {
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       );
       setAttachment('xlsx');
-      return res.send(exportAsXlsx(bundle));
+      return res.send(exportAsXlsx(bundle, locale));
     }
     if (format === 'json') {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -881,11 +901,11 @@ export async function createApp(dbPath?: string) {
     if (format === 'md' || format === 'markdown') {
       res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
       setAttachment('md');
-      return res.send(exportAsMarkdown(bundle, ws.name));
+      return res.send(exportAsMarkdown(bundle, ws.name, locale));
     }
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     setAttachment('csv');
-    return res.send(exportAsCsv(bundle));
+    return res.send(exportAsCsv(bundle, locale));
   };
 
   app.get('/api/workspaces/:id/export', (req, res) => {
@@ -894,7 +914,7 @@ export async function createApp(dbPath?: string) {
     const filterIds = req.query.itemIds !== undefined
       ? new Set(itemIdsParam.split(',').map((s) => s.trim()).filter(Boolean))
       : null;
-    return sendWorkspaceExport(req.params.id, format, filterIds, res);
+    return sendWorkspaceExport(req.params.id, format, filterIds, res, matchLocale(req.query.locale) ?? "zh-CN");
   });
 
   app.post('/api/workspaces/:id/export', (req, res) => {
@@ -902,7 +922,7 @@ export async function createApp(dbPath?: string) {
     const filterIds = Array.isArray(req.body?.itemIds)
       ? new Set((req.body.itemIds as unknown[]).map((s) => String(s).trim()).filter(Boolean))
       : null;
-    return sendWorkspaceExport(req.params.id, format, filterIds, res);
+    return sendWorkspaceExport(req.params.id, format, filterIds, res, matchLocale(req.body?.locale) ?? "zh-CN");
   });
 
   // --- Reusable Schemes ---
@@ -1069,6 +1089,12 @@ export async function createApp(dbPath?: string) {
   // Serve built frontend if dist/ exists
   const distDir = process.env.RUBRIC_DESK_DIST_DIR || process.env.DECISION_DESK_DIST_DIR || path.resolve(process.cwd(), 'dist');
   if (fs.existsSync(distDir)) {
+    // The packaged Tauri window navigates to this loopback HTTP origin, so
+    // the shell's bundled-asset CSP alone cannot protect its real page.
+    app.use((_req, res, next) => {
+      res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+      next();
+    });
     app.use(express.static(distDir));
     app.get('/{*splat}', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
@@ -1086,7 +1112,8 @@ if (isDirectRun) {
   const PORT = Number(process.env.PORT || 3052);
   createApp().then(({ app, db }) => {
     const server = app.listen(PORT, '127.0.0.1', () => {
-      console.log(`RubricDesk server listening on 127.0.0.1:${PORT}`);
+      const address = server.address();
+      console.log(`RubricDesk server listening on 127.0.0.1:${typeof address === 'object' && address ? address.port : PORT}`);
     });
     let shuttingDown = false;
     const shutdown = () => {
