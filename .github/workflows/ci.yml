@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -23,5 +27,44 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run verify:i18n
       - run: npm run build
       - run: npm run verify:synthetic
+
+  desktop:
+    needs: verify
+    # Packaging and the system capture helper currently target Windows x64.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - run: npm run verify:synthetic
+      - name: Lint native code before staging resources
+        run: |
+          $env:TAURI_CONFIG = Get-Content src-tauri/tauri.dev.conf.json -Raw
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      # beforeBuildCommand builds the frontend/server and stages the exact bundled runtime.
+      - run: npm run tauri:build:ci
+      - run: node scripts/verify-desktop-runtime.mjs --installer
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Upload verified installer (CI artifact only)
+        uses: actions/upload-artifact@v7
+        with:
+          name: RubricDesk-windows-x64-nsis
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7

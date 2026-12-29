@@ -9,7 +9,7 @@ import type { Request, Response } from 'express';
 const local = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
 
 export async function desktopSession(req: Request, res: Response) {
-  // This route precedes CORS. Only the initiating local tab receives the capture stream.
+  // Only the initiating same-origin local tab receives the opted-in capture stream.
   if (!local.test(req.headers.host ?? '') || req.get('sec-fetch-site') !== 'same-origin' ||
       !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.get('origin') ?? '') ||
       req.get('x-rubric-desk') !== 'shortcuts') {

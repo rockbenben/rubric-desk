@@ -11,7 +11,8 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: `${'http'}://${apiHost}:${apiPort}`,
-        changeOrigin: true,
+        // Preserve browser host for the backend same-origin check.
+        changeOrigin: false,
       },
     },
   },

@@ -3,7 +3,7 @@ import path from 'node:path';
 
 const root = process.cwd();
 const runtimeDir = path.join(root, 'src-tauri', 'runtime');
-const serverDeps = ['cors', 'express', 'mammoth', 'pdf-parse', 'sql.js', 'xlsx'];
+const serverDeps = ['express', 'mammoth', 'pdf-parse', 'sql.js', 'xlsx'];
 
 fs.rmSync(runtimeDir, { recursive: true, force: true });
 fs.mkdirSync(path.join(runtimeDir, 'dist-server'), { recursive: true });

@@ -1,19 +1,19 @@
 #[cfg(any(not(debug_assertions), test))]
 use std::io::{Read, Write};
-#[cfg(any(not(debug_assertions), test))]
-use std::net::TcpStream;
 #[cfg(not(debug_assertions))]
 use std::net::TcpListener;
+#[cfg(any(not(debug_assertions), test))]
+use std::net::TcpStream;
 #[cfg(all(not(debug_assertions), target_os = "windows"))]
 use std::os::windows::io::AsRawHandle;
 #[cfg(all(not(debug_assertions), target_os = "windows"))]
 use std::os::windows::process::CommandExt;
 #[cfg(any(not(debug_assertions), test))]
 use std::path::Path;
-#[cfg(not(debug_assertions))]
+#[cfg(any(not(debug_assertions), test))]
 use std::path::PathBuf;
 use std::process::Child;
-#[cfg(not(debug_assertions))]
+#[cfg(any(not(debug_assertions), test))]
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 #[cfg(any(not(debug_assertions), test))]
@@ -142,19 +142,25 @@ fn probe_rubric_desk(port: u16) -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     let req = format!(
-        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET /api/desktop/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0u8; 512];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => {
-            let text = String::from_utf8_lossy(&buf[..n]);
-            text.contains("200 OK") && text.contains("rubric-desk")
-        }
-        _ => false,
+    let mut response = Vec::new();
+    if stream.take(4096).read_to_end(&mut response).is_err() {
+        return false;
     }
+    let text = String::from_utf8_lossy(&response);
+    let Some((headers, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    headers
+        .lines()
+        .next()
+        .is_some_and(|line| line.starts_with("HTTP/1.1 200 "))
+        && serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|value| value["engine"] == "rubric-desk" && value["desktopManaged"] == true)
 }
 
 #[cfg(any(not(debug_assertions), test))]
@@ -166,9 +172,8 @@ fn find_existing_backend_port(port_file: &Path) -> Option<u16> {
             }
         }
     }
-    if probe_rubric_desk(3052) {
-        return Some(3052);
-    }
+    // A development server on the default port belongs to a different database.
+    // Reuse only a recorded, explicitly desktop-managed backend.
     None
 }
 
@@ -254,6 +259,21 @@ fn shutdown_backend(mut backend: ManagedBackend) {
     }
 }
 
+// Remote content needs an explicit application-command ACL. Grant only the
+// specific commands to this window's configured dev origin or the verified managed
+// backend's actual loopback port; a different localhost site gets no permission.
+fn trusted_desktop_capability(url: &tauri::Url, local: bool) -> String {
+    serde_json::json!({
+        "identifier": "trusted-workbench",
+        "description": "Select a folder or open the project repository in the trusted RubricDesk window",
+        "local": local,
+        "remote": { "urls": [format!("{}/*", url.origin().ascii_serialization())] },
+        "windows": ["main"],
+        "permissions": ["allow-pick-local-folder", "allow-open-repository"]
+    })
+    .to_string()
+}
+
 #[tauri::command]
 async fn pick_local_folder(app: tauri::AppHandle) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -268,6 +288,66 @@ async fn pick_local_folder(app: tauri::AppHandle) -> Option<String> {
     .flatten()
 }
 
+// Fixed destination only: do not expose the plugin's arbitrary URL/path opener to
+// the renderer. The native command is scoped to the trusted workbench origin.
+const REPOSITORY_URL: &str = "https://github.com/rockbenben/rubric-desk";
+
+#[tauri::command]
+fn open_repository() -> Result<(), String> {
+    tauri_plugin_opener::open_url(REPOSITORY_URL, None::<&str>).map_err(|error| error.to_string())
+}
+
+// A release is self-contained. Never use an unrelated working directory or a
+// developer's globally installed Node if installation resources are absent.
+#[cfg(any(not(debug_assertions), test))]
+fn bundled_runtime(resource_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !resource_dir.is_absolute() {
+        return None;
+    }
+    let runtime = resource_dir.join("runtime");
+    let node = runtime.join(if cfg!(target_os = "windows") {
+        "node.exe"
+    } else {
+        "node"
+    });
+    if !node.is_file()
+        || !runtime.join("dist-server/server/index.js").is_file()
+        || !runtime.join("dist/index.html").is_file()
+        || !runtime.join("package.json").is_file()
+    {
+        return None;
+    }
+    Some((runtime, node))
+}
+
+#[cfg(any(not(debug_assertions), test))]
+fn backend_command(runtime: &Path, node: &Path, db_path: &Path, port: u16) -> Command {
+    let mut cmd = Command::new(node);
+    cmd.arg(runtime.join("dist-server/server/index.js"))
+        .current_dir(runtime)
+        .stdin(Stdio::piped())
+        // The bundled Node must not preload a user's unrelated developer modules.
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .env("PORT", port.to_string())
+        .env("RUBRIC_DESK_DB_PATH", db_path)
+        .env("RUBRIC_DESK_DIST_DIR", runtime.join("dist"))
+        .env("RUBRIC_DESK_PARENT_STDIN", "1");
+    cmd
+}
+
+#[cfg(not(debug_assertions))]
+fn startup_error(app: &tauri::App, explanation: &str) {
+    let handle = app.handle().clone();
+    // Startup happens on the main thread. Use the asynchronous native dialog,
+    // not a blocking dialog or a panic that leaves users without an explanation.
+    app.dialog()
+        .message(explanation)
+        .title("RubricDesk")
+        .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+        .show(move |_| handle.exit(1));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -280,36 +360,34 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .manage(BackendProcess(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![pick_local_folder])
+        .invoke_handler(tauri::generate_handler![pick_local_folder, open_repository])
         .setup(|app| {
+            #[cfg(debug_assertions)]
+            if let Some(url) = app.config().build.dev_url.as_ref() {
+                app.add_capability(trusted_desktop_capability(url, true))?;
+            }
             #[cfg(not(debug_assertions))]
             {
-                let runtime_dir = app
+                let Some((runtime_dir, node_bin)) = app
                     .path()
                     .resource_dir()
                     .ok()
-                    .map(|p| p.join("runtime"))
-                    .filter(|p| p.join("dist-server").join("server").join("index.js").exists())
-                    .or_else(|| std::env::current_dir().ok())
-                    .unwrap_or_else(|| PathBuf::from("."));
-
-                let node_name = if cfg!(target_os = "windows") {
-                    "node.exe"
-                } else {
-                    "node"
-                };
-                let bundled_node = runtime_dir.join(node_name);
-                let node_bin: PathBuf = if bundled_node.exists() {
-                    bundled_node
-                } else {
-                    PathBuf::from("node")
+                    .and_then(|p| bundled_runtime(&p))
+                else {
+                    startup_error(app, "Application runtime is missing or incomplete. Reinstall RubricDesk from its installer. Your saved data is not removed.");
+                    return Ok(());
                 };
 
-                let data_dir = app
-                    .path()
-                    .app_data_dir()
-                    .unwrap_or_else(|_| runtime_dir.join("data"));
-                let _ = std::fs::create_dir_all(&data_dir);
+                // Do not fall back into a shared installation/resource folder
+                // when the per-user data directory is unavailable.
+                let Ok(data_dir) = app.path().app_data_dir() else {
+                    startup_error(app, "Cannot find the RubricDesk user data folder. Check your Windows profile and try again.");
+                    return Ok(());
+                };
+                if std::fs::create_dir_all(&data_dir).is_err() {
+                    startup_error(app, "Cannot open the RubricDesk user data folder. Check folder permissions and try again.");
+                    return Ok(());
+                }
                 let db_path = data_dir.join("materialdesk.sqlite");
                 let port_file = data_dir.join("backend-port.txt");
                 let lock_file = data_dir.join("backend.lock");
@@ -320,14 +398,7 @@ pub fn run() {
                     Some(existing_port)
                 } else {
                     let port = pick_free_port();
-                    let mut cmd = Command::new(&node_bin);
-                    cmd.arg(runtime_dir.join("dist-server").join("server").join("index.js"))
-                        .current_dir(&runtime_dir)
-                        .stdin(Stdio::piped())
-                        .env("PORT", port.to_string())
-                        .env("RUBRIC_DESK_DB_PATH", &db_path)
-                        .env("RUBRIC_DESK_DIST_DIR", runtime_dir.join("dist"))
-                        .env("RUBRIC_DESK_PARENT_STDIN", "1");
+                    let mut cmd = backend_command(&runtime_dir, &node_bin, &db_path, port);
 
                     #[cfg(target_os = "windows")]
                     cmd.creation_flags(0x08000000);
@@ -370,9 +441,12 @@ pub fn run() {
                         if let Ok(url) =
                             format!("http://127.0.0.1:{port}").parse::<tauri::Url>()
                         {
+                            app.add_capability(trusted_desktop_capability(&url, false))?;
                             let _ = window.navigate(url);
                         }
                     }
+                } else {
+                    startup_error(app, "The bundled local service could not start. Close other RubricDesk windows, then try opening the app again.");
                 }
             }
             let _ = app;
@@ -398,6 +472,113 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    #[test]
+    fn release_runtime_uses_only_packaged_paths_and_clean_node_environment() {
+        let root = std::env::temp_dir().join(format!(
+            "rd-runtime-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let runtime = root.join("runtime");
+        let node = runtime.join(if cfg!(target_os = "windows") {
+            "node.exe"
+        } else {
+            "node"
+        });
+        let entry = runtime.join("dist-server/server/index.js");
+        let index = runtime.join("dist/index.html");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(&index, "").unwrap();
+        std::fs::write(runtime.join("package.json"), "{}").unwrap();
+
+        assert!(
+            bundled_runtime(Path::new(".")).is_none(),
+            "relative resource paths must not be accepted"
+        );
+        assert!(
+            bundled_runtime(&root).is_none(),
+            "a missing Node binary cannot fall back to PATH"
+        );
+        std::fs::write(&node, "").unwrap();
+        let (resolved_runtime, resolved_node) = bundled_runtime(&root).expect("complete bundle");
+        assert_eq!(resolved_runtime, runtime);
+        assert_eq!(resolved_node, node);
+        let db = root.join("isolated data/fixture.sqlite");
+        let cmd = backend_command(&resolved_runtime, &resolved_node, &db, 49152);
+        assert_eq!(cmd.get_program(), node.as_os_str());
+        assert_eq!(cmd.get_current_dir(), Some(runtime.as_path()));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec![entry.as_os_str()]);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for name in ["NODE_OPTIONS", "NODE_PATH"] {
+            assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None));
+        }
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("RUBRIC_DESK_DB_PATH")),
+            Some(&Some(db.as_os_str()))
+        );
+        std::fs::remove_file(&entry).unwrap();
+        assert!(
+            bundled_runtime(&root).is_none(),
+            "a missing server entry cannot fall back to CWD"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn workbench_commands_are_explicit_and_limited_to_trusted_origin() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/acl-manifests.json"
+        )))
+        .unwrap();
+        let permission = &manifest["__app-acl__"]["permissions"]["allow-pick-local-folder"];
+        assert_eq!(
+            permission["commands"]["allow"],
+            serde_json::json!(["pick_local_folder"])
+        );
+        let repository_permission =
+            &manifest["__app-acl__"]["permissions"]["allow-open-repository"];
+        assert_eq!(
+            repository_permission["commands"]["allow"],
+            serde_json::json!(["open_repository"])
+        );
+        assert_eq!(REPOSITORY_URL, "https://github.com/rockbenben/rubric-desk");
+
+        let defaults: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert!(defaults.get("remote").is_none());
+        assert_eq!(defaults["permissions"], serde_json::json!(["core:default"]));
+
+        let url = tauri::Url::parse("http://127.0.0.1:49152/workspace").unwrap();
+        let cap: serde_json::Value =
+            serde_json::from_str(&trusted_desktop_capability(&url, false)).unwrap();
+        assert_eq!(
+            cap["remote"]["urls"],
+            serde_json::json!(["http://127.0.0.1:49152/*"])
+        );
+        assert_eq!(cap["local"], false);
+        assert_eq!(cap["windows"], serde_json::json!(["main"]));
+        assert_eq!(
+            cap["permissions"],
+            serde_json::json!(["allow-pick-local-folder", "allow-open-repository"])
+        );
+
+        let dev_url = tauri::Url::parse("http://localhost:5173/").unwrap();
+        let dev: serde_json::Value =
+            serde_json::from_str(&trusted_desktop_capability(&dev_url, true)).unwrap();
+        assert_eq!(
+            dev["remote"]["urls"],
+            serde_json::json!(["http://localhost:5173/*"])
+        );
+        assert_eq!(dev["local"], true);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_job_object_layout_and_creation_succeeds() {
@@ -407,7 +588,10 @@ mod tests {
             144
         );
         let job = win_job::KillOnCloseJob::create();
-        assert!(job.is_some(), "CreateJobObjectW + SetInformationJobObject failed");
+        assert!(
+            job.is_some(),
+            "CreateJobObjectW + SetInformationJobObject failed"
+        );
     }
 
     #[test]
@@ -418,16 +602,40 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut req = [0u8; 256];
                 let _ = stream.read(&mut req);
-                let body = r#"{"ok":true,"engine":"rubric-desk"}"#;
+                let body = r#"{"ok":true,"engine":"rubric-desk","desktopManaged":true}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
-                let _ = stream.write_all(resp.as_bytes());
+                // HTTP headers and body may arrive in separate TCP reads.
+                let boundary = resp.find("\r\n\r\n").unwrap() + 4;
+                stream.write_all(&resp.as_bytes()[..boundary]).unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+                stream.write_all(&resp.as_bytes()[boundary..]).unwrap();
             }
         });
         assert!(probe_rubric_desk(port));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn probe_rejects_a_development_server_even_with_matching_engine() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let n = stream.read(&mut req).unwrap();
+            assert!(String::from_utf8_lossy(&req[..n]).contains("/api/desktop/health"));
+            let body = r#"{"ok":true,"engine":"rubric-desk"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        assert!(!probe_rubric_desk(port));
         let _ = handle.join();
     }
 
@@ -441,7 +649,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut req = [0u8; 256];
                 let _ = stream.read(&mut req);
-                let body = r#"{"ok":true,"engine":"rubric-desk"}"#;
+                let body = r#"{"ok":true,"engine":"rubric-desk","desktopManaged":true}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),

@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 2,
+  "framework": "tauri",
+  "platforms": [
+    "windows-x64"
+  ],
+  "deviations": [
+    {
+      "rule": "platforms",
+      "value": [
+        "windows-x64"
+      ],
+      "reason": "Desktop packaging and global capture currently target Windows x64, including the bundled Node runtime and Windows .NET Framework helper. Web CI also covers Linux; a web build does not certify a desktop release on Linux, macOS or ARM64.",
+      "revisitWhen": "Cross-platform or ARM64 desktop support is implemented and native build, runtime and installer verification are available."
+    },
+    {
+      "rule": "workflow-release-missing",
+      "reason": "Desktop CI builds an unsigned NSIS installer and retains it as a temporary CI artifact; there is no authorized public desktop release or update channel.",
+      "revisitWhen": "The maintainer approves public desktop distribution and a release/update identity and signing plan."
+    }
+  ]
+}

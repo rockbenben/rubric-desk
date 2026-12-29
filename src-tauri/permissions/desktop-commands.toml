@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-pick-local-folder"
+description = "Allows the user to select a local folder in RubricDesk."
+commands.allow = ["pick_local_folder"]
+
+[[permission]]
+identifier = "allow-open-repository"
+description = "Allows opening the fixed RubricDesk GitHub repository."
+commands.allow = ["open_repository"]
