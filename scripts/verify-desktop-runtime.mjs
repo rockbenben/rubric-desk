@@ -42,6 +42,15 @@ function requireWindowsX64(file) {
 function extractInstaller() {
   assert.equal(process.platform, 'win32', 'NSIS verification requires Windows');
   const release = path.resolve('src-tauri/target/x86_64-pc-windows-msvc/release');
+  // Verify the production NSIS script actually includes both busy-file hooks
+  // before Tauri can forcibly stop the running app or modify any payload.
+  const nsisScript = fs.readFileSync(path.join(release, 'nsis/x64/installer.nsi'), 'utf8');
+  assert.match(nsisScript, /!include[^\r\n]+installer-hooks\.nsh/);
+  for (const hook of ['PREINSTALL', 'PREUNINSTALL']) {
+    const start = nsisScript.indexOf(`!insertmacro NSIS_HOOK_${hook}`);
+    const firstAction = nsisScript.indexOf('!insertmacro CheckIfAppIsRunning', start);
+    assert(start >= 0 && firstAction > start, `${hook} must guard before process shutdown`);
+  }
   const bundle = path.join(release, 'bundle/nsis');
   const installers = fs.readdirSync(bundle, { withFileTypes: true }).filter(entry => entry.isFile() && entry.name.endsWith('-setup.exe'));
   assert.equal(installers.length, 1, 'expected exactly one fresh NSIS installer');
