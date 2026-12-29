@@ -14,6 +14,7 @@ RubricDesk is a local-first workbench for quick decisions, reusable templates, a
 Use Node.js 22.12 or newer. Run these commands from the repository root.
 
 - `npm ci` installs the locked dependencies; use `npm install` only when changing dependencies.
+- Do not add Dependabot version-update configuration. Review and update dependencies deliberately before releases; keep vulnerability checks and locked installs.
 - `npm run dev` starts Express and Vite. Open `http://localhost:5173`. Vite proxies `/api` to port 3052 by default.
 - `npm run typecheck` checks both TypeScript configurations without emitting files.
 - `npm run verify:i18n` checks the localized UI message catalog and its coverage.
