@@ -261,7 +261,9 @@
 
 ## Tauri 2 桌面端打包与运行
 
-需本机已安装 Rust 工具链与 Windows WebView2：
+正式版通过 [GitHub Releases](https://github.com/rockbenben/rubric-desk/releases) 提供 Windows x64 NSIS 安装包及 `SHA256SUMS`。安装器未签名，系统可能显示安全提示；从官方 Release 下载并核对摘要。已安装桌面版自带 Node.js 运行时，不需要另行安装 Node.js。升级前先退出工作台，再运行新版安装器；目前未提供应用内自动更新或其他桌面架构的正式安装包。
+
+自行从源码构建时，需本机已安装 Rust 工具链与 Windows WebView2：
 
 ```bash
 npm run build

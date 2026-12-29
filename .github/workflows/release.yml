@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - name: Require the stable release tag ref
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_TYPE" == tag && "$TAG" != *-* ]] || { echo 'Dispatch on a stable release tag'; exit 1; }
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - id: version
+        run: node .github/scripts/release-version.mjs resolve tauri
+      - name: Check the remote tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ steps.version.outputs.commit }}
+        run: node .github/scripts/release-state.mjs guard
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.validate.outputs.version }}
+      commit: ${{ needs.validate.outputs.commit }}
+
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: rubricdesk-release-publication
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      INSTALLER_SHA256: ${{ needs.build.outputs.installer_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: node .github/scripts/release-state.mjs guard
+      - name: Require the artifact ID from the native verification job
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]'
+      - name: Retrieve only the verified build artifact
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: dist
+      - name: Verify installer identity and generate SHA256SUMS
+        run: node .github/scripts/release-prep.mjs assets dist
+      - name: Preserve a maintainer-authored draft body
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$REPO/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          node .github/scripts/release-prep.mjs notes "$RUNNER_TEMP/releases.json"
+      - run: node .github/scripts/release-state.mjs guard
+      - name: Stage verified assets on the draft
+        id: stage
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG }}
+          name: ${{ steps.notes.outputs.title }}
+          draft: true
+          prerelease: false
+          generate_release_notes: ${{ steps.notes.outputs.preserve != 'true' }}
+          body: ${{ steps.notes.outputs.body }}
+          fail_on_unmatched_files: true
+          files: dist/*
+      - uses: actions/attest@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Publish the verified draft
+        env:
+          RELEASE_ID: ${{ steps.stage.outputs.id }}
+        run: node .github/scripts/release-state.mjs publish dist

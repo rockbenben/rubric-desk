@@ -14,9 +14,9 @@
       "revisitWhen": "Cross-platform or ARM64 desktop support is implemented and native build, runtime and installer verification are available."
     },
     {
-      "rule": "workflow-release-missing",
-      "reason": "Desktop CI builds an unsigned NSIS installer and retains it as a temporary CI artifact; there is no authorized public desktop release or update channel.",
-      "revisitWhen": "The maintainer approves public desktop distribution and a release/update identity and signing plan."
+      "rule": "windows-unsigned",
+      "reason": "No Windows code-signing certificate is configured; the first Windows x64 NSIS release is unsigned and downloads include hashes. Updates are manual.",
+      "revisitWhen": "A Windows code-signing certificate or Azure Artifact Signing and a supported updater channel become available."
     }
   ]
 }

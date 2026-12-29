@@ -6,7 +6,7 @@
 
 [快速开始](#快速开始) · [试用双语字幕](#批量检查双语字幕) · [使用指南](docs/guide.md)
 
-原始材料和记录保存在本机。目前提供源码，暂无正式安装包 Release。安装 Node.js 22.12+ 后可运行本机 Web 工作台，无需 API Key 即可体验关键词模拟；需要真实 AI 评估时再配置模型。
+原始材料和记录保存在本机。Windows x64 桌面安装包从 [GitHub Releases](https://github.com/rockbenben/rubric-desk/releases) 获取；若暂无正式版，也可安装 Node.js 22.12+ 从源码运行本机 Web 工作台。无需 API Key 即可体验关键词模拟，需要真实 AI 评估时再配置模型。
 
 ![RubricDesk 工单分诊结果，显示是否升级、问题类型和紧急程度，每项均可确认或纠正](docs/images/ticket-review.png)
 
@@ -60,7 +60,7 @@ npm run dev
 
 ## 桌面端与开发
 
-源码预览的 Web 工作台没有桌面全局快捷键。Windows x64 桌面端目前使用 Tauri 2 构建，需按指南准备 Rust、MSVC、WebView2 等依赖；CI 生成未签名 NSIS 构建附件，并非正式 Release。
+Windows x64 桌面版使用 Tauri 2，下载对应版本的 `-setup.exe` 并核对 `SHA256SUMS`。安装包未签名，系统可能显示安全提醒；已安装的桌面版无需另装 Node.js，更新时先关闭应用并手动安装新版。源码构建需要 Rust、MSVC、WebView2 等依赖。源码预览的 Web 工作台没有桌面全局快捷键。
 
 Windows 桌面端可按 `Ctrl + Alt + J` 读取选中文字，按 `Ctrl + Alt + K` 框选截图。先在「全局快捷键」中点击「开启本次会话」。两种操作都只填入草稿，需要手动提交。
 
